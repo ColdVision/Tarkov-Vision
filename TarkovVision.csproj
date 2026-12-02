@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>TarkovVision</AssemblyName>
+    <Version>1.0.0</Version>
+    <Product>Tarkov Vision</Product>
+    <Company>ColdVision</Company>
+    <Description>Adaptive Display Tone Curve &amp; OBS 3D LUT for Escape from Tarkov (SDR &amp; HDR MHC2)</Description>
+    <ApplicationIcon>Assets\TarkovVision.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\TarkovVision.ico" LogicalName="TarkovVision.AppIcon" />
+  </ItemGroup>
+</Project>
