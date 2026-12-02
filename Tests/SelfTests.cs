@@ -139,6 +139,14 @@ internal static class SelfTests
 
         Require(downDelta > upDelta * 2.0,
             $"Asymmetric EMA attack ({downDelta:F3}) must respond significantly faster than release ({upDelta:F3}).");
+
+        // Daytime outdoor stability: moderate sky/tree camera panning must NOT pump brightness
+        var dayTrees = new FrameStats(0.05, 0.08, 0.13, 0.24, 0.55, 0.72, 0.28, 5000, new int[256]);
+        smoother.Reset(CurveParams.Neutral);
+        var tDay = smoother.UpdateTarget(dayTrees, preset);
+        var dayPan = dayTrees with { ShadowP = 0.15, MedianP50 = 0.27, HighlightP = 0.61 };
+        var tDayPan = smoother.UpdateTarget(dayPan, preset);
+        Require(tDayPan == tDay, "Daytime camera panning should stay rock-steady without pumping target curve.");
     }
 
     private static void TestAdaptiveControllerLifecycle()

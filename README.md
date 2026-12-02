@@ -164,7 +164,7 @@
 ## ⚡ Установка
 
 ### Вариант 1 — Готовый установщик (рекомендуется)
-1. Скачайте **`TarkovVision-Setup-1.0.1.exe`** со страницы [Releases](https://github.com/ColdVision/Tarkov-Vision/releases/latest).
+1. Скачайте **`TarkovVision-Setup-1.0.2.exe`** со страницы [Releases](https://github.com/ColdVision/Tarkov-Vision/releases/latest).
 2. Запустите установщик — язык определится автоматически по языку Windows (**Русский** / **English**).
 3. При желании отметьте галочки **«Создать ярлык на рабочем столе»** и **«Добавить в автозапуск с Windows»**.
 4. Запустите **Tarkov Vision**. Если монитор в режиме HDR — один раз нажмите **«Настроить HDR (1 раз)»** на верхней плашке.

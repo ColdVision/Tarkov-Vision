@@ -372,8 +372,8 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
     internal const int BankCount = 48;
     private const int NormalMaxIndex = 35; // 0..35 = daylight/indoor adaptation; 36..47 = adaptive Night Range Stretch
     private const int MaxLegacyBankScan = 128;
-    private const long MinSwitchIntervalMs = 40; // ~25 Hz cap (fast switch, 0 FPS drop; 0 switches when steady)
-    private const double IndexHysteresis = 0.58;
+    private const long MinSwitchIntervalMs = 50; // ~20 Hz cap (fast switch, 0 FPS drop; 0 switches when steady)
+    private const double IndexHysteresis = 0.78;
     private const double PerceptualGamma = 1.25; // Finer steps in low-lift range where eye sensitivity is highest
     private const int RebakeDebounceMs = 250;
 

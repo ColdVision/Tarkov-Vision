@@ -42,15 +42,30 @@ internal sealed class AdaptiveSmoother
         // If user edited any slider or switched preset, bypass deadband immediately!
         bool presetChanged = lastPreset != preset;
 
-        // Hysteresis deadband prevents micro-flicker from grass sway, FPS counter, or static scene noise.
+        // Hysteresis deadband prevents micro-flicker from grass sway, FPS counter, or daytime sky glances.
         if (!presetChanged && anchoredStats is { } prev)
         {
-            bool shadowMoved = Math.Abs(stats.ShadowP - prev.ShadowP) >= 0.008;
-            bool midMoved = Math.Abs(stats.MedianP50 - prev.MedianP50) >= 0.012;
-            bool hiMoved = Math.Abs(stats.HighlightP - prev.HighlightP) >= 0.015;
-            bool spikeMoved = Math.Abs(stats.P99 - prev.P99) >= 0.025;
+            bool daylight = (prev.MedianP50 >= 0.14 || prev.HighlightP >= 0.45) && stats.P99 < 0.90;
+            double shTh = daylight ? 0.026 : 0.010;
+            double midTh = daylight ? 0.040 : 0.015;
+            double hiTh = daylight ? 0.080 : 0.020;
+            double spTh = daylight ? 0.120 : 0.030;
+
+            bool shadowMoved = Math.Abs(stats.ShadowP - prev.ShadowP) >= shTh;
+            bool midMoved = Math.Abs(stats.MedianP50 - prev.MedianP50) >= midTh;
+            bool hiMoved = Math.Abs(stats.HighlightP - prev.HighlightP) >= hiTh;
+            bool spikeMoved = Math.Abs(stats.P99 - prev.P99) >= spTh;
             if (!shadowMoved && !midMoved && !hiMoved && !spikeMoved)
                 return target;
+
+            var candidate = ComputeTarget(stats, preset);
+            if (daylight && candidate.MaxDelta(target) < 0.075)
+                return target;
+
+            anchoredStats = stats;
+            lastPreset = preset;
+            target = candidate;
+            return target;
         }
 
         anchoredStats = stats;
@@ -82,14 +97,19 @@ internal sealed class AdaptiveSmoother
         double fastAlpha = 1.0 - Math.Exp(-dtSeconds / attackTau);
         double slowAlpha = 1.0 - Math.Exp(-dtSeconds / releaseTau);
 
-        // Asymmetric EMA: pull down shadow lift/gamma/night-stretch FAST when bright light appears,
-        // and engage highlight roll-off FAST; lift shadows SMOOTHLY when entering dark rooms.
-        double slAlpha = target.ShadowLift < current.ShadowLift ? fastAlpha : slowAlpha;
-        double gmAlpha = target.Gamma < current.Gamma ? fastAlpha : slowAlpha;
-        double hrAlpha = target.HighlightRolloff > current.HighlightRolloff ? fastAlpha : slowAlpha;
-        double ctAlpha = target.Contrast < current.Contrast ? fastAlpha : slowAlpha;
-        double baAlpha = target.BlackAnchor < current.BlackAnchor ? fastAlpha : slowAlpha;
-        double ngAlpha = target.NightGain < current.NightGain ? fastAlpha : slowAlpha;
+        // Engage fast Attack ONLY for real glare/flashlights or stepping from dark interiors into bright sunlight;
+        // normal daytime camera panning stays calm and steady at ReleaseMs speed.
+        bool urgentBrighten = (current.ShadowLift - target.ShadowLift) >= 0.22
+            || (target.HighlightRolloff - current.HighlightRolloff) >= 0.25
+            || (anchoredStats?.P99 >= 0.90);
+        double downAlpha = urgentBrighten ? fastAlpha : slowAlpha;
+
+        double slAlpha = target.ShadowLift < current.ShadowLift ? downAlpha : slowAlpha;
+        double gmAlpha = target.Gamma < current.Gamma ? downAlpha : slowAlpha;
+        double hrAlpha = target.HighlightRolloff > current.HighlightRolloff ? downAlpha : slowAlpha;
+        double ctAlpha = target.Contrast < current.Contrast ? downAlpha : slowAlpha;
+        double baAlpha = target.BlackAnchor < current.BlackAnchor ? downAlpha : slowAlpha;
+        double ngAlpha = target.NightGain < current.NightGain ? downAlpha : slowAlpha;
 
         current = new CurveParams(
             MoveChannel(current.ShadowLift, target.ShadowLift, slAlpha),

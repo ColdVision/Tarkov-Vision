@@ -46,10 +46,9 @@ internal static class FrameAnalyzer
     {
         RoiMode.Center60 => xn is >= 0.20 and <= 0.80 && yn is >= 0.20 and <= 0.80,
         RoiMode.FullFrame => true,
-        _ => yn is >= 0.12 and <= 0.90
+        _ => yn is >= 0.22 and <= 0.90     // Exclude top sky band (0..22%) to stop daytime sky-glance pumping
             && !(xn < 0.14 && yn < 0.28)   // Top-left health silhouette
             && !(xn < 0.24 && yn > 0.68)   // Bottom-left stance / noise / watermark
-            && !(xn > 0.86 && yn < 0.16)   // Top-right FPS / ping indicator
     };
 
     internal static unsafe FrameStats AnalyzePointer(
