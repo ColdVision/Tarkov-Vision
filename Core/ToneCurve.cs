@@ -88,22 +88,24 @@ internal static class ToneCurve
             x = Math.Pow(Math.Clamp(x, 0.0, 1.0), 1.0 / safeGamma);
         }
 
-        // 3) S-curve contrast around midtones to keep both shadows and overcast daylight crisp & punchy
+        // 3) Asymmetric S-curve contrast: full depth in shadows, gentler upper half so lamp halos don't bloom
         if (p.Contrast > 0.0001)
         {
-            double k = 1.0 + Math.Clamp(p.Contrast, 0.0, 0.65) * 1.30;
+            double ct = Math.Clamp(p.Contrast, 0.0, 0.65);
+            double kDark = 1.0 + ct * 1.30;
+            double kLight = 1.0 + ct * 0.48;
             const double pivot = 0.36;
             x = x <= pivot
-                ? pivot * Math.Pow(x / pivot, k)
-                : 1.0 - (1.0 - pivot) * Math.Pow((1.0 - x) / (1.0 - pivot), k);
+                ? pivot * Math.Pow(x / pivot, kDark)
+                : 1.0 - (1.0 - pivot) * Math.Pow((1.0 - x) / (1.0 - pivot), kLight);
         }
 
-        // 4) Soft-knee Highlight Roll-off to prevent blown-out lights / sky without graying overcast daylight
+        // 4) Soft-knee Highlight Roll-off to tame blinding lamps, flashlights, and bright windows
         if (p.HighlightRolloff > 0.0001)
         {
             double hr = Math.Clamp(p.HighlightRolloff, 0.0, 1.0);
-            double knee = 0.72 - 0.16 * hr;
-            double ceiling = 1.0 - 0.055 * hr;
+            double knee = 0.68 - 0.22 * hr;
+            double ceiling = 1.0 - 0.18 * hr;
             if (x > knee)
             {
                 double t = (x - knee) / (1.0 - knee);

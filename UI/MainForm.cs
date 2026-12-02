@@ -9,6 +9,13 @@ internal sealed class MainForm : Form
     private const int ToggleHotkeyId = 201;
     private const string GitHubRepoUrl = "https://github.com/ColdVision/Tarkov-Vision";
     private static string AppName => "Tarkov Vision";
+    private static readonly string AppVersionTag = FormatVersion();
+
+    private static string FormatVersion()
+    {
+        var v = typeof(MainForm).Assembly.GetName().Version;
+        return v is null ? "v1.0.0" : $"v{v.Major}.{v.Minor}.{v.Build}";
+    }
 
     private static readonly Lazy<Icon> AppIcon = new(() =>
     {
@@ -156,7 +163,7 @@ internal sealed class MainForm : Form
     private void BuildUi()
     {
         uiBuilt = true;
-        Text = AppName;
+        Text = $"{AppName} {AppVersionTag}";
         Font = new Font("Segoe UI", 9.5F);
         BackColor = Theme.Canvas;
         ForeColor = Theme.Text;
@@ -184,7 +191,8 @@ internal sealed class MainForm : Form
         Controls.Add(shell);
 
         // --- Header ---
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1, Margin = Padding.Empty };
+        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 7, RowCount = 1, Margin = Padding.Empty };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 198));
@@ -199,7 +207,16 @@ internal sealed class MainForm : Form
             ForeColor = Theme.Text,
             AutoSize = true,
             Anchor = AnchorStyles.Left,
-            Margin = new Padding(0, 0, 12, 0)
+            Margin = new Padding(0, 0, 6, 0)
+        };
+        var versionLbl = new Label
+        {
+            Text = AppVersionTag,
+            Font = new Font("Segoe UI Semibold", 8.8F),
+            ForeColor = Theme.Muted,
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 7, 12, 0)
         };
         modeBadge = new ModeBadgePill
         {
@@ -228,11 +245,12 @@ internal sealed class MainForm : Form
         };
 
         header.Controls.Add(title, 0, 0);
-        header.Controls.Add(modeBadge, 1, 0);
-        header.Controls.Add(tabBar, 2, 0);
-        header.Controls.Add(linearBtn, 3, 0);
-        header.Controls.Add(langBtn, 4, 0);
-        header.Controls.Add(githubBtn, 5, 0);
+        header.Controls.Add(versionLbl, 1, 0);
+        header.Controls.Add(modeBadge, 2, 0);
+        header.Controls.Add(tabBar, 3, 0);
+        header.Controls.Add(linearBtn, 4, 0);
+        header.Controls.Add(langBtn, 5, 0);
+        header.Controls.Add(githubBtn, 6, 0);
         shell.Controls.Add(header, 0, 0);
 
         // --- View Host ---
