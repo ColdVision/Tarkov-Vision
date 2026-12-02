@@ -1,6 +1,6 @@
 ; Tarkov Vision Windows Installer (Inno Setup 6)
 #define MyAppName "Tarkov Vision"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "ColdVision"
 #define MyAppURL "https://github.com/ColdVision/Tarkov-Vision"
 #define MyAppExeName "TarkovVision.exe"

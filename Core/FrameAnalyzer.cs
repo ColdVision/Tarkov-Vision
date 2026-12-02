@@ -27,6 +27,20 @@ internal static class FrameAnalyzer
 {
     private const int TargetGridWidth = 160;
     private const int TargetGridHeight = 90;
+    private const int LinearLutMax = 4095;
+    private static readonly byte[] LinearToSrgbByteLut = BuildLinearToSrgbByteLut();
+
+    private static byte[] BuildLinearToSrgbByteLut()
+    {
+        var lut = new byte[LinearLutMax + 1];
+        for (int i = 0; i <= LinearLutMax; i++)
+        {
+            double lin = i / (double)LinearLutMax;
+            double srgb = lin <= 0.0031308 ? 12.92 * lin : 1.055 * Math.Pow(lin, 1.0 / 2.4) - 0.055;
+            lut[i] = (byte)Math.Clamp((int)Math.Round(srgb * 255.0), 0, 255);
+        }
+        return lut;
+    }
 
     internal static bool IsInRoi(double xn, double yn, RoiMode mode) => mode switch
     {
@@ -126,10 +140,9 @@ internal static class FrameAnalyzer
                             double r = Math.Clamp((double)BitConverter.UInt16BitsToHalf(hp[0]) * invWhiteScale, 0.0, 1.0);
                             double g = Math.Clamp((double)BitConverter.UInt16BitsToHalf(hp[1]) * invWhiteScale, 0.0, 1.0);
                             double b = Math.Clamp((double)BitConverter.UInt16BitsToHalf(hp[2]) * invWhiteScale, 0.0, 1.0);
-                            // sRGB encode for perceptual luma histogram matching SDR
+                            // Fast 4096-entry linear -> sRGB LUT (avoids ~10k Math.Pow calls per HDR frame)
                             double lin = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                            double srgb = lin <= 0.0031308 ? 12.92 * lin : 1.055 * Math.Pow(lin, 1.0 / 2.4) - 0.055;
-                            luma = (int)Math.Round(Math.Clamp(srgb, 0.0, 1.0) * 255.0);
+                            luma = LinearToSrgbByteLut[Math.Clamp((int)(lin * LinearLutMax + 0.5), 0, LinearLutMax)];
                             break;
                         }
                     default:

@@ -5,6 +5,16 @@ namespace TarkovVision.UI;
 
 internal sealed class CurveGraphControl : Control
 {
+    private const int HistBins = 48;
+    private const int PointStep = 4;
+    private const int PointCount = 256 / PointStep + 1;
+
+    private readonly double[] groupedBins = new double[HistBins];
+    private readonly PointF[] capPoints = new PointF[PointCount];
+    private readonly PointF[] activePoints = new PointF[PointCount];
+    private readonly Font axisFont = new("Segoe UI", 7.5F);
+    private readonly Font tagFont = new("Segoe UI", 7.2F, FontStyle.Bold);
+
     private CurveParams activeCurve = CurveParams.Neutral;
     private CurveParams maxCapCurve = CurveParams.Neutral;
     private FrameStats stats = FrameStats.Empty;
@@ -19,11 +29,28 @@ internal sealed class CurveGraphControl : Control
 
     internal void UpdateState(in CurveParams active, in CurveParams cap, in FrameStats frameStats, bool enabled)
     {
+        if (isEnabled == enabled
+            && active.MaxDelta(activeCurve) < 0.0005
+            && cap.MaxDelta(maxCapCurve) < 0.0005
+            && ReferenceEquals(stats.Histogram256, frameStats.Histogram256)
+            && stats.SampleCount == frameStats.SampleCount)
+            return;
+
         activeCurve = active;
         maxCapCurve = cap;
         stats = frameStats;
         isEnabled = enabled;
         Invalidate();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            axisFont.Dispose();
+            tagFont.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -58,23 +85,22 @@ internal sealed class CurveGraphControl : Control
         // Histogram bars in background
         if (stats.SampleCount > 0 && stats.Histogram256.Length == 256)
         {
-            const int bins = 48;
-            var grouped = new double[bins];
+            Array.Clear(groupedBins);
             double maxBin = 1;
             for (int i = 0; i < 256; i++)
             {
-                int b = Math.Min(bins - 1, i * bins / 256);
-                grouped[b] += stats.Histogram256[i];
+                int b = Math.Min(HistBins - 1, i * HistBins / 256);
+                groupedBins[b] += stats.Histogram256[i];
             }
-            foreach (double v in grouped)
-                if (v > maxBin) maxBin = v;
+            for (int b = 0; b < HistBins; b++)
+                if (groupedBins[b] > maxBin) maxBin = groupedBins[b];
 
             using var histBrush = new SolidBrush(Color.FromArgb(46, Theme.Accent));
-            float barW = plot.Width / (float)bins;
-            for (int b = 0; b < bins; b++)
+            float barW = plot.Width / (float)HistBins;
+            for (int b = 0; b < HistBins; b++)
             {
                 // Mild sqrt compression so spikes don't crush dark histogram bars visually
-                double norm = Math.Sqrt(grouped[b] / maxBin);
+                double norm = Math.Sqrt(groupedBins[b] / maxBin);
                 float bh = (float)(norm * plot.Height * 0.42);
                 if (bh >= 1f)
                     g.FillRectangle(histBrush, plot.Left + b * barW, plot.Bottom - bh, Math.Max(1f, barW - 1f), bh);
@@ -100,21 +126,21 @@ internal sealed class CurveGraphControl : Control
         if (!maxCapCurve.IsNearNeutral)
         {
             var capLut = ToneCurve.BuildNormalizedLut(maxCapCurve);
-            var capPts = BuildPoints(plot, capLut);
+            FillPoints(plot, capLut, capPoints);
             using var capPen = new Pen(Color.FromArgb(90, Theme.Accent), Logical(1.2f)) { DashStyle = DashStyle.Dot };
-            g.DrawLines(capPen, capPts);
+            g.DrawLines(capPen, capPoints);
         }
 
         // Active curve
         var curveToDraw = isEnabled ? activeCurve : CurveParams.Neutral;
         var activeLut = ToneCurve.BuildNormalizedLut(curveToDraw);
-        var activePts = BuildPoints(plot, activeLut);
+        FillPoints(plot, activeLut, activePoints);
 
         // Subtle filled area under curve
         using (var fillPath = new GraphicsPath())
         {
-            fillPath.AddLines(activePts);
-            fillPath.AddLine(activePts[^1], new PointF(plot.Right, plot.Bottom));
+            fillPath.AddLines(activePoints);
+            fillPath.AddLine(activePoints[^1], new PointF(plot.Right, plot.Bottom));
             fillPath.AddLine(new PointF(plot.Right, plot.Bottom), new PointF(plot.Left, plot.Bottom));
             fillPath.CloseFigure();
             using var areaBrush = new LinearGradientBrush(plot,
@@ -130,11 +156,10 @@ internal sealed class CurveGraphControl : Control
             EndCap = LineCap.Round
         })
         {
-            g.DrawLines(curvePen, activePts);
+            g.DrawLines(curvePen, activePoints);
         }
 
         // Axis labels
-        using var axisFont = new Font("Segoe UI", 7.5F);
         TextRenderer.DrawText(g, "100%", axisFont, new Rectangle(outer.Left + 2, plot.Top - 5, Logical(26), Logical(14)),
             Theme.Muted, TextFormatFlags.Right | TextFormatFlags.NoPrefix);
         TextRenderer.DrawText(g, "0", axisFont, new Rectangle(outer.Left + 2, plot.Bottom - Logical(10), Logical(22), Logical(14)),
@@ -157,23 +182,20 @@ internal sealed class CurveGraphControl : Control
         float x = plot.Left + (float)(Math.Clamp(normX, 0.0, 1.0) * plot.Width);
         using var pen = new Pen(Color.FromArgb(145, color), 1f) { DashStyle = DashStyle.Dash };
         g.DrawLine(pen, x, plot.Top, x, plot.Bottom);
-        using var font = new Font("Segoe UI", 7.2F, FontStyle.Bold);
         var rect = new Rectangle((int)x - Logical(16), plot.Top + Logical(2), Logical(34), Logical(13));
-        TextRenderer.DrawText(g, tag, font, rect, color, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
+        TextRenderer.DrawText(g, tag, tagFont, rect, color, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix);
     }
 
-    private static PointF[] BuildPoints(Rectangle plot, double[] lut)
+    private static void FillPoints(Rectangle plot, double[] lut, PointF[] dst)
     {
-        const int step = 4;
-        var list = new List<PointF>(256 / step + 2);
-        for (int i = 0; i < 256; i += step)
+        int idx = 0;
+        for (int i = 0; i < 256; i += PointStep)
         {
             float px = plot.Left + (i / 255f) * plot.Width;
             float py = plot.Bottom - (float)lut[i] * plot.Height;
-            list.Add(new PointF(px, py));
+            dst[idx++] = new PointF(px, py);
         }
-        list.Add(new PointF(plot.Right, plot.Bottom - (float)lut[255] * plot.Height));
-        return list.ToArray();
+        dst[idx] = new PointF(plot.Right, plot.Bottom - (float)lut[255] * plot.Height);
     }
 
     private int Logical(int number) => (int)Math.Round(number * DeviceDpi / 96.0);

@@ -15,6 +15,7 @@ internal sealed class MainForm : Form
         using var stream = typeof(MainForm).Assembly.GetManifestResourceStream("TarkovVision.AppIcon");
         return stream is null ? SystemIcons.Application : new Icon(stream);
     });
+    private static readonly Lazy<bool> NvapiAvailable = new(() => Vibrance.TryCreate() is not null);
 
     private readonly AppSettings settings;
     private readonly AdaptiveController controller;
@@ -40,7 +41,9 @@ internal sealed class MainForm : Form
 
     private bool uiBuilt, trayDirty = true, loadingUi, capturingHotkey, exiting, opening;
     private long lastTickMs;
+    private long lastGateCheckMs;
     private int uiRefreshCounter;
+    private Font? trayBoldFont;
 
     // Header & Tabs
     private SegmentedTabBar tabBar = null!;
@@ -980,6 +983,15 @@ internal sealed class MainForm : Form
         {
             while (!token.IsCancellationRequested)
             {
+                // Skip GPU/PCIe DXGI capture completely when Tarkov is not focused in window/raid-gated modes
+                if (!testMode && settings.ActivationMode != ActivationMode.Always && !RaidDetector.IsTarkovForegroundWindow())
+                {
+                    raidSilhouettePresent = false;
+                    if (token.WaitHandle.WaitOne(250))
+                        break;
+                    continue;
+                }
+
                 int hz = Math.Clamp(settings.CaptureHz, 1, 10);
                 int intervalMs = 1000 / hz;
 
@@ -1062,6 +1074,11 @@ internal sealed class MainForm : Form
 
     private void EvaluateActivationGate(bool force)
     {
+        long now = Environment.TickCount64;
+        if (!force && now - lastGateCheckMs < 200)
+            return;
+        lastGateCheckMs = now;
+
         bool nextOpen = settings.ActivationMode switch
         {
             ActivationMode.Always => true,
@@ -1227,7 +1244,7 @@ internal sealed class MainForm : Form
             lblReleaseTitle.ForeColor = autoMode ? Theme.Text : Theme.Muted;
 
             var disp = controller.Snapshot().Display ?? selectedDisplay;
-            bool hasVibrance = disp is { SupportsMhc2: true } || (disp is { IsAmd: false } && Vibrance.TryCreate() is not null);
+            bool hasVibrance = disp is { SupportsMhc2: true } || (disp is { IsAmd: false } && NvapiAvailable.Value);
             slVibrance.Enabled = hasVibrance;
             lblVibranceTitle.ForeColor = hasVibrance ? Theme.Text : Theme.Muted;
 
@@ -1573,9 +1590,10 @@ internal sealed class MainForm : Form
         };
         trayMenu.Items.Add(headerItem);
 
+        trayBoldFont ??= new Font(trayMenu.Font, FontStyle.Bold);
         var openItem = new ToolStripMenuItem(Language.Text("Открыть окно", "Open Window"), null, (_, _) => ShowWindow())
         {
-            Font = new Font(trayMenu.Font, FontStyle.Bold)
+            Font = trayBoldFont
         };
         trayMenu.Items.Add(openItem);
 
@@ -2031,6 +2049,9 @@ internal sealed class MainForm : Form
             controller.Dispose();
             tray.Dispose();
             trayMenu.Dispose();
+            trayBoldFont?.Dispose();
+            trayBoldFont = null;
+            uiTips.Dispose();
         }
         base.Dispose(disposing);
     }
