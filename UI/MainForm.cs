@@ -60,6 +60,7 @@ internal sealed class MainForm : Form
     private readonly ToolTip uiTips = new();
     private ModeBadgePill modeBadge = null!;
     private Panel liveView = null!;
+    private RoiPanel? roiPanel;
     private ObsPanel? obsPanel;
 
     // OBS sync state
@@ -195,7 +196,7 @@ internal sealed class MainForm : Form
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 198));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 256));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 48));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 42));
@@ -656,9 +657,23 @@ internal sealed class MainForm : Form
         diagnosticBanner.Visible = false;
     }
 
-    private void SwitchTab(bool obs)
+    private void SwitchTab(AppTab tab)
     {
-        if (obs && obsPanel is null && liveView.Parent is { } hostObs)
+        if (tab == AppTab.Zones && roiPanel is null && liveView.Parent is { } hostRoi)
+        {
+            roiPanel = new RoiPanel(
+                settings.GetRoiMargins(),
+                margins => settings.SetRoiMargins(margins),
+                margins =>
+                {
+                    settings.SetRoiMargins(margins);
+                    SaveSettingsSafe();
+                    SetStatus(Language.Text("Зоны анализа сохранены.", "Analysis zones saved."));
+                });
+            hostRoi.Controls.Add(roiPanel);
+        }
+
+        if (tab == AppTab.Obs && obsPanel is null && liveView.Parent is { } hostObs)
         {
             obsPanel = new ObsPanel(
                 GetObsSettings(),
@@ -669,15 +684,21 @@ internal sealed class MainForm : Form
             hostObs.Controls.Add(obsPanel);
         }
 
-        liveView.Visible = !obs;
+        liveView.Visible = tab == AppTab.Live;
+        if (roiPanel is not null)
+        {
+            roiPanel.Visible = tab == AppTab.Zones;
+            if (tab == AppTab.Zones)
+                roiPanel.BringToFront();
+        }
         if (obsPanel is not null)
         {
-            obsPanel.Visible = obs;
-            if (obs)
+            obsPanel.Visible = tab == AppTab.Obs;
+            if (tab == AppTab.Obs)
                 obsPanel.BringToFront();
         }
 
-        tabBar.SetSelected(obs);
+        tabBar.SetSelected(tab);
     }
 
     private void LoadDisplays(bool initial)
@@ -1039,7 +1060,8 @@ internal sealed class MainForm : Form
                     out var stats,
                     out double silhouetteScore,
                     out string? error,
-                    sdrWhiteScale);
+                    sdrWhiteScale,
+                    settings.GetRoiMargins());
 
                 if (outcome == CaptureOutcome.Captured)
                 {
@@ -1403,7 +1425,7 @@ internal sealed class MainForm : Form
     private void ApplyLanguageUi()
     {
         if (!uiBuilt) return;
-        tabBar.SetLabels(Language.Text("Адаптация", "Live"), "OBS");
+        tabBar.SetLabels(Language.Text("Адаптация", "Live"), Language.Text("Зоны", "Zones"), "OBS");
         langBtn.Text = Language.IsEnglish ? "RU" : "EN";
 
         foreach (var update in languageUpdates)
@@ -1413,6 +1435,7 @@ internal sealed class MainForm : Form
         UpdateModeAndBadges();
         if (selectedDisplay is { SupportsAdaptation: false })
             diagnosticLabel.Text = selectedDisplay.DiagnosticMessage();
+        roiPanel?.ApplyLanguage();
         obsPanel?.ApplyLanguage();
     }
 
@@ -1759,10 +1782,14 @@ internal sealed class MainForm : Form
                 settings.Presets = reloaded.Presets;
                 settings.CaptureHz = reloaded.CaptureHz;
                 settings.RoiMode = reloaded.RoiMode;
+                settings.SetRoiMargins(reloaded.GetRoiMargins());
                 settings.ActivationMode = reloaded.ActivationMode;
 
                 if (uiBuilt)
+                {
                     LoadPresetIntoEditor(settings.GetActivePreset());
+                    roiPanel?.LoadMargins(settings.GetRoiMargins());
+                }
                 EvaluateActivationGate(force: true);
                 if (settings.AutoEnabled && activationGateOpen && settings.GetActivePreset().IsManual)
                     controller.ApplyManualImmediate(settings.GetActivePreset());
@@ -2214,8 +2241,20 @@ internal sealed class MainForm : Form
             bmp.Save(screenshotPath, System.Drawing.Imaging.ImageFormat.Png);
         }
 
+        // Test Zones tab + screenshot
+        SwitchTab(AppTab.Zones);
+        Application.DoEvents();
+        if (roiPanel is null || !roiPanel.Visible)
+            throw new InvalidOperationException("Zones tab failed to open.");
+        string zonesPath = Path.ChangeExtension(screenshotPath, ".zones.png");
+        using (var bmp = new Bitmap(Width, Height))
+        {
+            DrawToBitmap(bmp, new Rectangle(Point.Empty, bmp.Size));
+            bmp.Save(zonesPath, System.Drawing.Imaging.ImageFormat.Png);
+        }
+
         // Test OBS tab + Copy from Live button + screenshot
-        SwitchTab(obs: true);
+        SwitchTab(AppTab.Obs);
         Application.DoEvents();
         if (obsPanel is null || !obsPanel.Visible)
             throw new InvalidOperationException("OBS tab failed to open.");
@@ -2228,7 +2267,7 @@ internal sealed class MainForm : Form
             bmp.Save(obsPath, System.Drawing.Imaging.ImageFormat.Png);
         }
 
-        SwitchTab(obs: false);
+        SwitchTab(AppTab.Live);
         Application.DoEvents();
 
         // Test hotkey capture & language toggle

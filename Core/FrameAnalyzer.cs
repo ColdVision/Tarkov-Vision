@@ -9,6 +9,38 @@ internal enum RoiMode
     FullFrame = 2
 }
 
+internal readonly record struct RoiMargins(double Top, double Bottom, double Left, double Right)
+{
+    internal static readonly RoiMargins Default = new(0.30, 0.10, 0.0, 0.0);
+    internal static readonly RoiMargins Zero = new(0.0, 0.0, 0.0, 0.0);
+
+    internal const double MaxSingleEdge = 0.45;
+    internal const double MinActiveSpan = 0.20;
+
+    internal RoiMargins Normalized()
+    {
+        double t = Math.Clamp(Top, 0.0, MaxSingleEdge);
+        double b = Math.Clamp(Bottom, 0.0, MaxSingleEdge);
+        if (t + b > 1.0 - MinActiveSpan)
+        {
+            double excess = (t + b) - (1.0 - MinActiveSpan);
+            t = Math.Max(0.0, t - excess * 0.5);
+            b = Math.Max(0.0, b - excess * 0.5);
+        }
+
+        double l = Math.Clamp(Left, 0.0, MaxSingleEdge);
+        double r = Math.Clamp(Right, 0.0, MaxSingleEdge);
+        if (l + r > 1.0 - MinActiveSpan)
+        {
+            double excess = (l + r) - (1.0 - MinActiveSpan);
+            l = Math.Max(0.0, l - excess * 0.5);
+            r = Math.Max(0.0, r - excess * 0.5);
+        }
+
+        return new RoiMargins(t, b, l, r);
+    }
+}
+
 internal readonly record struct FrameStats(
     double P01,
     double P05,
@@ -42,14 +74,22 @@ internal static class FrameAnalyzer
         return lut;
     }
 
-    internal static bool IsInRoi(double xn, double yn, RoiMode mode) => mode switch
+    internal static bool IsFixedHudExcluded(double xn, double yn) =>
+        (xn < 0.14 && yn < 0.28)     // Top-left health silhouette (always excluded)
+        || (xn < 0.24 && yn > 0.68); // Bottom-left stance / noise / watermark (always excluded)
+
+    internal static bool IsInRoi(double xn, double yn, RoiMode mode, RoiMargins? margins = null)
     {
-        RoiMode.Center60 => xn is >= 0.20 and <= 0.80 && yn is >= 0.20 and <= 0.80,
-        RoiMode.FullFrame => true,
-        _ => yn is >= 0.22 and <= 0.90     // Exclude top sky band (0..22%) to stop daytime sky-glance pumping
-            && !(xn < 0.14 && yn < 0.28)   // Top-left health silhouette
-            && !(xn < 0.24 && yn > 0.68)   // Bottom-left stance / noise / watermark
-    };
+        if (mode == RoiMode.Center60)
+            return xn is >= 0.20 and <= 0.80 && yn is >= 0.20 and <= 0.80;
+        if (mode == RoiMode.FullFrame)
+            return true;
+
+        var m = margins ?? RoiMargins.Default;
+        return yn >= m.Top && yn <= 1.0 - m.Bottom
+            && xn >= m.Left && xn <= 1.0 - m.Right
+            && !IsFixedHudExcluded(xn, yn);
+    }
 
     internal static unsafe FrameStats AnalyzePointer(
         byte* data,
@@ -61,7 +101,8 @@ internal static class FrameAnalyzer
         int shadowPercentile,
         int highlightPercentile,
         int[]? reusableHistogram = null,
-        double sdrWhiteScale = 1.0)
+        double sdrWhiteScale = 1.0,
+        RoiMargins? roiMargins = null)
     {
         if (data == null || width <= 0 || height <= 0)
             return FrameStats.Empty;
@@ -88,6 +129,8 @@ internal static class FrameAnalyzer
         long sum = 0;
         int count = 0;
 
+        var effectiveMargins = (roiMargins ?? RoiMargins.Default).Normalized();
+
         for (int y = stepY / 2; y < height; y += stepY)
         {
             double yn = y * invH;
@@ -95,7 +138,7 @@ internal static class FrameAnalyzer
             for (int x = stepX / 2; x < width; x += stepX)
             {
                 double xn = x * invW;
-                if (!IsInRoi(xn, yn, roi))
+                if (!IsInRoi(xn, yn, roi, effectiveMargins))
                     continue;
 
                 int luma;
@@ -172,7 +215,8 @@ internal static class FrameAnalyzer
         Bitmap bitmap,
         RoiMode roi,
         int shadowPercentile,
-        int highlightPercentile)
+        int highlightPercentile,
+        RoiMargins? roiMargins = null)
     {
         var rect = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
         var locked = bitmap.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
@@ -186,7 +230,8 @@ internal static class FrameAnalyzer
                 87, // BGRA
                 roi,
                 shadowPercentile,
-                highlightPercentile);
+                highlightPercentile,
+                roiMargins: roiMargins);
         }
         finally
         {

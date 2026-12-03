@@ -36,6 +36,10 @@ internal sealed class AppSettings
     public bool AutoEnabled { get; set; } = true;
     public int CaptureHz { get; set; } = 4;
     public RoiMode RoiMode { get; set; } = RoiMode.TarkovMasked;
+    public double RoiTop { get; set; } = 0.30;
+    public double RoiBottom { get; set; } = 0.10;
+    public double RoiLeft { get; set; } = 0.0;
+    public double RoiRight { get; set; } = 0.0;
     public ActivationMode ActivationMode { get; set; } = ActivationMode.Always;
     public Hotkey? ToggleHotkey { get; set; } = Hotkey.DefaultToggle;
     public Hotkey? RestoreHotkey { get; set; }
@@ -60,6 +64,17 @@ internal sealed class AppSettings
             TargetShadow: 16, ShadowPercentile: 20, HighlightPercentile: 95,
             AttackMs: 200, ReleaseMs: 1000, Vibrance: 60)
     ];
+
+    internal RoiMargins GetRoiMargins() => new RoiMargins(RoiTop, RoiBottom, RoiLeft, RoiRight).Normalized();
+
+    internal void SetRoiMargins(RoiMargins margins)
+    {
+        var m = margins.Normalized();
+        RoiTop = Math.Round(m.Top, 3);
+        RoiBottom = Math.Round(m.Bottom, 3);
+        RoiLeft = Math.Round(m.Left, 3);
+        RoiRight = Math.Round(m.Right, 3);
+    }
 
     internal VisionPreset GetActivePreset() =>
         Presets.FirstOrDefault(p => string.Equals(p.Id, ActivePresetId, StringComparison.OrdinalIgnoreCase))
@@ -99,6 +114,7 @@ internal sealed class AppSettings
             loaded.RestoreHotkey = null;
         if (!Enum.IsDefined(loaded.RoiMode))
             loaded.RoiMode = RoiMode.TarkovMasked;
+        loaded.SetRoiMargins(loaded.GetRoiMargins());
         if (!Enum.IsDefined(loaded.ActivationMode))
             loaded.ActivationMode = ActivationMode.Always;
         return loaded;

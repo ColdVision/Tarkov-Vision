@@ -154,29 +154,38 @@ internal sealed class ModeBadgePill : Control
     }
 }
 
+internal enum AppTab
+{
+    Live = 0,
+    Zones = 1,
+    Obs = 2
+}
+
 internal sealed class SegmentedTabBar : Control
 {
-    private bool obsSelected;
+    private AppTab selectedTab = AppTab.Live;
     private bool obsActiveDot;
     private int hoverIdx = -1;
     private string liveText = "Адаптация";
+    private string zonesText = "Зоны";
     private string obsText = "OBS";
 
-    internal event Action<bool>? TabChanged;
+    internal event Action<AppTab>? TabChanged;
 
-    internal bool IsObsSelected => obsSelected;
+    internal AppTab SelectedTab => selectedTab;
 
-    internal void SetLabels(string live, string obs)
+    internal void SetLabels(string live, string zones, string obs)
     {
         liveText = live;
+        zonesText = zones;
         obsText = obs;
         Invalidate();
     }
 
-    internal void SetSelected(bool obs)
+    internal void SetSelected(AppTab tab)
     {
-        if (obsSelected == obs) return;
-        obsSelected = obs;
+        if (selectedTab == tab) return;
+        selectedTab = tab;
         Invalidate();
     }
 
@@ -190,14 +199,38 @@ internal sealed class SegmentedTabBar : Control
     internal SegmentedTabBar()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-        Font = new Font("Segoe UI Semibold", 9F, FontStyle.Bold);
+        Font = new Font("Segoe UI Semibold", 8.8F, FontStyle.Bold);
         Cursor = Cursors.Hand;
+    }
+
+    private (Rectangle Live, Rectangle Zones, Rectangle Obs) GetSegmentRects()
+    {
+        var outer = Rectangle.Inflate(ClientRectangle, -1, -1);
+        int pad = Math.Max(2, (int)Math.Round(3 * DeviceDpi / 96.0));
+        int innerW = Math.Max(3, outer.Width - pad * 2);
+        int innerH = Math.Max(1, outer.Height - pad * 2);
+        int w0 = (int)Math.Round(innerW * 0.41);
+        int w1 = (int)Math.Round(innerW * 0.29);
+        int w2 = innerW - w0 - w1;
+        return (
+            new Rectangle(outer.Left + pad, outer.Top + pad, w0, innerH),
+            new Rectangle(outer.Left + pad + w0, outer.Top + pad, w1, innerH),
+            new Rectangle(outer.Left + pad + w0 + w1, outer.Top + pad, w2, innerH)
+        );
+    }
+
+    private int HitSegment(int x)
+    {
+        var (r0, r1, _) = GetSegmentRects();
+        if (x < r0.Right) return 0;
+        if (x < r1.Right) return 1;
+        return 2;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        int next = e.X >= Width / 2 ? 1 : 0;
+        int next = HitSegment(e.X);
         if (next != hoverIdx) { hoverIdx = next; Invalidate(); }
     }
 
@@ -211,12 +244,12 @@ internal sealed class SegmentedTabBar : Control
     {
         base.OnMouseClick(e);
         if (e.Button != MouseButtons.Left) return;
-        bool wantObs = e.X >= Width / 2;
-        if (wantObs != obsSelected)
+        var next = (AppTab)HitSegment(e.X);
+        if (next != selectedTab)
         {
-            obsSelected = wantObs;
+            selectedTab = next;
             Invalidate();
-            TabChanged?.Invoke(obsSelected);
+            TabChanged?.Invoke(selectedTab);
         }
     }
 
@@ -228,28 +261,33 @@ internal sealed class SegmentedTabBar : Control
         int r = (int)Math.Round(9 * DeviceDpi / 96.0);
         Theme.Box(g, outer, r, Theme.SurfaceDeep, Theme.Line);
 
-        int pad = Math.Max(2, (int)Math.Round(3 * DeviceDpi / 96.0));
-        int halfW = (outer.Width - pad * 2) / 2;
-        var leftRect = new Rectangle(outer.Left + pad, outer.Top + pad, halfW, outer.Height - pad * 2);
-        var rightRect = new Rectangle(outer.Left + pad + halfW, outer.Top + pad, outer.Width - pad * 2 - halfW, outer.Height - pad * 2);
-        var activeRect = obsSelected ? rightRect : leftRect;
+        var (liveRect, zonesRect, obsRect) = GetSegmentRects();
+        var activeRect = selectedTab switch
+        {
+            AppTab.Zones => zonesRect,
+            AppTab.Obs => obsRect,
+            _ => liveRect
+        };
         Theme.Box(g, activeRect, Math.Max(4, r - 2), Theme.Selected, Theme.Accent);
 
-        Color liveInk = !obsSelected ? Theme.Accent : hoverIdx == 0 ? Theme.Text : Theme.Muted;
-        Color obsInk = obsSelected ? Theme.Accent : hoverIdx == 1 ? Theme.Text : Theme.Muted;
+        Color liveInk = selectedTab == AppTab.Live ? Theme.Accent : hoverIdx == 0 ? Theme.Text : Theme.Muted;
+        Color zonesInk = selectedTab == AppTab.Zones ? Theme.Accent : hoverIdx == 1 ? Theme.Text : Theme.Muted;
+        Color obsInk = selectedTab == AppTab.Obs ? Theme.Accent : hoverIdx == 2 ? Theme.Text : Theme.Muted;
 
-        TextRenderer.DrawText(g, liveText, Font, leftRect, liveInk,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        TextRenderer.DrawText(g, liveText, Font, liveRect, liveInk,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(g, zonesText, Font, zonesRect, zonesInk,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
         int dot = Math.Max(5, (int)Math.Round(6 * DeviceDpi / 96.0));
-        var obsTextRect = new Rectangle(rightRect.Left, rightRect.Top, rightRect.Width - dot - 6, rightRect.Height);
+        var obsTextRect = new Rectangle(obsRect.Left + 2, obsRect.Top, Math.Max(1, obsRect.Width - dot - 10), obsRect.Height);
         TextRenderer.DrawText(g, obsText, Font, obsTextRect, obsInk,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
         var prev = g.SmoothingMode;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         using (var b = new SolidBrush(obsActiveDot ? Theme.Accent : Theme.Muted))
-            g.FillEllipse(b, rightRect.Right - dot - 10, rightRect.Top + (rightRect.Height - dot) / 2, dot, dot);
+            g.FillEllipse(b, obsRect.Right - dot - 8, obsRect.Top + (obsRect.Height - dot) / 2, dot, dot);
         g.SmoothingMode = prev;
     }
 }

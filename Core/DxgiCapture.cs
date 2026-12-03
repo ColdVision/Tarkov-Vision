@@ -210,7 +210,8 @@ internal sealed unsafe class DxgiCapture : IDisposable
         out FrameStats stats,
         out double silhouetteScore,
         out string? error,
-        double sdrWhiteScale = 1.0)
+        double sdrWhiteScale = 1.0,
+        RoiMargins? roiMargins = null)
     {
         stats = FrameStats.Empty;
         silhouetteScore = 0.0;
@@ -288,7 +289,8 @@ internal sealed unsafe class DxgiCapture : IDisposable
                 shadowPercentile,
                 highlightPercentile,
                 reusableHist,
-                sdrWhiteScale);
+                sdrWhiteScale,
+                roiMargins);
             if (detectSilhouette)
             {
                 silhouetteScore = RaidDetector.DetectHealthSilhouette(

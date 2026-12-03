@@ -1,9 +1,12 @@
 ; Tarkov Vision Windows Installer (Inno Setup 6)
 #define MyAppName "Tarkov Vision"
-#define MyAppVersion "1.0.2"
+#define MyAppVersion "1.0.3"
 #define MyAppPublisher "ColdVision"
 #define MyAppURL "https://github.com/ColdVision/Tarkov-Vision"
 #define MyAppExeName "TarkovVision.exe"
+#ifndef PublishDir
+#define PublishDir "..\dist\publish"
+#endif
 
 [Setup]
 AppId={{8F54B8D2-4A9E-4E91-9B12-7E91A504C9B1}
@@ -51,7 +54,7 @@ Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "{cm:Add
 Name: "autostart"; Description: "{cm:AutoStart}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\dist\publish\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PublishDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

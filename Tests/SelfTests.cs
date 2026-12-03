@@ -56,6 +56,19 @@ internal static class SelfTests
         Require(masked.HighlightP < 0.15, $"Corridor masked P95 should stay dark (~0.06), got {masked.HighlightP:F3}.");
         Require(full.HighlightP >= masked.HighlightP, "FullFrame includes bright HUD/edges so its P95 >= masked.");
 
+        // Custom ROI margins: fixed HUD gray zones remain excluded even at 0% edge margins, and L/R/T/B margins apply
+        Require(!FrameAnalyzer.IsInRoi(0.05, 0.12, RoiMode.TarkovMasked, RoiMargins.Zero),
+            "Health silhouette gray zone must always stay excluded even at 0% margins.");
+        Require(!FrameAnalyzer.IsInRoi(0.10, 0.85, RoiMode.TarkovMasked, RoiMargins.Zero),
+            "Bottom-left stance gray zone must always stay excluded even at 0% margins.");
+        Require(FrameAnalyzer.IsInRoi(0.50, 0.05, RoiMode.TarkovMasked, RoiMargins.Zero),
+            "Top edge must be included when Top margin is set to 0%.");
+        var customMargins = new RoiMargins(0.25, 0.15, 0.20, 0.20);
+        Require(!FrameAnalyzer.IsInRoi(0.15, 0.50, RoiMode.TarkovMasked, customMargins)
+            && !FrameAnalyzer.IsInRoi(0.85, 0.50, RoiMode.TarkovMasked, customMargins)
+            && FrameAnalyzer.IsInRoi(0.50, 0.50, RoiMode.TarkovMasked, customMargins),
+            "Custom Left/Right/Top/Bottom ROI margins must exclude outer borders and keep center.");
+
         // Synthetic 50/50 split histogram percentile check
         var hist = new int[256];
         hist[20] = 500;
@@ -200,6 +213,10 @@ internal static class SelfTests
                 AutoEnabled = false,
                 CaptureHz = 5,
                 RoiMode = RoiMode.Center60,
+                RoiTop = 0.25,
+                RoiBottom = 0.12,
+                RoiLeft = 0.08,
+                RoiRight = 0.14,
                 ToggleHotkey = new Hotkey(6, (int)Keys.NumPad1)
             };
             s.Save(path);
@@ -207,6 +224,10 @@ internal static class SelfTests
             Require(loaded.DisplayId == "disp-1" && loaded.ActivePresetId == "night"
                 && !loaded.AutoEnabled && loaded.CaptureHz == 5
                 && loaded.RoiMode == RoiMode.Center60
+                && Math.Abs(loaded.RoiTop - 0.25) < 0.001
+                && Math.Abs(loaded.RoiBottom - 0.12) < 0.001
+                && Math.Abs(loaded.RoiLeft - 0.08) < 0.001
+                && Math.Abs(loaded.RoiRight - 0.14) < 0.001
                 && loaded.ToggleHotkey == new Hotkey(6, (int)Keys.NumPad1),
                 "Settings save/load roundtrip failed.");
         }
