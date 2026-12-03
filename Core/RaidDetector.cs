@@ -10,6 +10,14 @@ internal enum ActivationMode
     TarkovRaid = 2
 }
 
+internal readonly record struct RaidProbeResult(
+    double SilhouetteScore,
+    bool IsTopTabBarMenu,
+    bool HasOutOfRaidBottomBar)
+{
+    internal bool IsInRaidInventoryMenu => IsTopTabBarMenu && !HasOutOfRaidBottomBar;
+}
+
 internal static class RaidDetector
 {
     private const int PatchW = 20;
@@ -125,6 +133,193 @@ internal static class RaidDetector
             }
         }
         return bestScore;
+    }
+
+    internal static unsafe RaidProbeResult DetectRaidState(
+        byte* data,
+        int rowPitch,
+        int width,
+        int height,
+        uint dxgiFormat,
+        double sdrWhiteScale = 1.0)
+    {
+        double score = DetectHealthSilhouette(data, rowPitch, width, height, dxgiFormat, sdrWhiteScale);
+        float invWhiteScale = (float)(1.0 / Math.Clamp(sdrWhiteScale, 1.0, 12.5));
+        bool hasOutOfRaidBar = DetectOutOfRaidBottomBar(data, rowPitch, width, height, dxgiFormat, invWhiteScale);
+        bool isTopTabMenu = DetectTopTabBarMenu(data, rowPitch, width, height, dxgiFormat, invWhiteScale);
+        return new RaidProbeResult(score, isTopTabMenu, hasOutOfRaidBar);
+    }
+
+    internal static unsafe RaidProbeResult DetectRaidState(Bitmap bitmap)
+    {
+        var rect = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+        var locked = bitmap.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            return DetectRaidState((byte*)locked.Scan0, locked.Stride, bitmap.Width, bitmap.Height, 87);
+        }
+        finally
+        {
+            bitmap.UnlockBits(locked);
+        }
+    }
+
+    private static unsafe bool DetectOutOfRaidBottomBar(
+        byte* data, int rowPitch, int width, int height, uint dxgiFormat, float invWhiteScale)
+    {
+        if (data == null || width < 320 || height < 240)
+            return false;
+
+        const int buckets = 14;
+        const int rows = 5;
+        const int colsPerBucket = 10;
+        int pillBuckets = 0;
+        int darkBuckets = 0;
+
+        for (int b = 0; b < buckets; b++)
+        {
+            double x0 = 0.02 + b * (0.96 / buckets);
+            double x1 = 0.02 + (b + 1) * (0.96 / buckets);
+            int brightNeutral = 0;
+            float sumLuma = 0f;
+            float sumChroma = 0f;
+            int total = 0;
+
+            for (int r = 0; r < rows; r++)
+            {
+                int y = Math.Clamp((int)Math.Round(height * (0.974 + r * 0.005)), 0, height - 1);
+                byte* row = data + (nint)y * rowPitch;
+                for (int c = 0; c < colsPerBucket; c++)
+                {
+                    int x = Math.Clamp((int)Math.Round(width * (x0 + (c + 0.5) * (x1 - x0) / colsPerBucket)), 0, width - 1);
+                    ReadPixelSrgb(row, x, dxgiFormat, invWhiteScale, out float pr, out float pg, out float pb);
+                    float luma = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb;
+                    float chroma = MathF.Max(pr, MathF.Max(pg, pb)) - MathF.Min(pr, MathF.Min(pg, pb));
+                    if (luma >= 0.58f && chroma <= 0.06f)
+                        brightNeutral++;
+                    sumLuma += luma;
+                    sumChroma += chroma;
+                    total++;
+                }
+            }
+
+            float brightFrac = brightNeutral / (float)total;
+            float meanLuma = sumLuma / total;
+            float meanChroma = sumChroma / total;
+            if (brightFrac >= 0.30f && meanChroma <= 0.06f)
+                pillBuckets++;
+            else if (meanLuma <= 0.24f && meanChroma <= 0.07f && brightFrac < 0.18f)
+                darkBuckets++;
+        }
+
+        return pillBuckets is >= 1 and <= 2 && darkBuckets >= 9;
+    }
+
+    private static unsafe bool DetectTopTabBarMenu(
+        byte* data, int rowPitch, int width, int height, uint dxgiFormat, float invWhiteScale)
+    {
+        if (data == null || width < 320 || height < 240)
+            return false;
+
+        const int buckets = 10;
+        const int rows = 5;
+        const int colsPerBucket = 10;
+        int activeTabBuckets = 0;
+        int darkBuckets = 0;
+
+        for (int b = 0; b < buckets; b++)
+        {
+            double x0 = 0.01 + b * (0.71 / buckets);
+            double x1 = 0.01 + (b + 1) * (0.71 / buckets);
+            int brightNeutral = 0;
+            float sumLuma = 0f;
+            int total = 0;
+
+            for (int r = 0; r < rows; r++)
+            {
+                int y = Math.Clamp((int)Math.Round(height * (0.011 + r * 0.0052)), 0, height - 1);
+                byte* row = data + (nint)y * rowPitch;
+                for (int c = 0; c < colsPerBucket; c++)
+                {
+                    int x = Math.Clamp((int)Math.Round(width * (x0 + (c + 0.5) * (x1 - x0) / colsPerBucket)), 0, width - 1);
+                    ReadPixelSrgb(row, x, dxgiFormat, invWhiteScale, out float pr, out float pg, out float pb);
+                    float luma = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb;
+                    float chroma = MathF.Max(pr, MathF.Max(pg, pb)) - MathF.Min(pr, MathF.Min(pg, pb));
+                    if (luma >= 0.58f && chroma <= 0.16f)
+                        brightNeutral++;
+                    sumLuma += luma;
+                    total++;
+                }
+            }
+
+            float brightFrac = brightNeutral / (float)total;
+            float meanLuma = sumLuma / total;
+            if (brightFrac >= 0.22f)
+                activeTabBuckets++;
+            else if (meanLuma <= 0.30f && brightFrac < 0.15f)
+                darkBuckets++;
+        }
+
+        if (activeTabBuckets is < 1 or > 2 || darkBuckets < 6)
+            return false;
+
+        // Verify dark header gap between tabs and right-edge BACK button (X: 72%..88%)
+        float gapSum = 0f;
+        int gapCount = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int y = Math.Clamp((int)Math.Round(height * (0.011 + r * 0.0052)), 0, height - 1);
+            byte* row = data + (nint)y * rowPitch;
+            for (int c = 0; c < 12; c++)
+            {
+                int x = Math.Clamp((int)Math.Round(width * (0.72 + (c + 0.5) * (0.16 / 12.0))), 0, width - 1);
+                ReadPixelSrgb(row, x, dxgiFormat, invWhiteScale, out float pr, out float pg, out float pb);
+                gapSum += 0.2126f * pr + 0.7152f * pg + 0.0722f * pb;
+                gapCount++;
+            }
+        }
+        return (gapSum / gapCount) <= 0.26f;
+    }
+
+    private static unsafe void ReadPixelSrgb(
+        byte* row, int srcX, uint dxgiFormat, float invWhiteScale, out float r, out float g, out float b)
+    {
+        switch (dxgiFormat)
+        {
+            case 28:
+            case 29:
+                {
+                    uint v = *(uint*)(row + srcX * 4);
+                    r = (v & 0xFF) / 255f;
+                    g = ((v >> 8) & 0xFF) / 255f;
+                    b = ((v >> 16) & 0xFF) / 255f;
+                    return;
+                }
+            case 24:
+                {
+                    uint v = *(uint*)(row + srcX * 4);
+                    r = (v & 0x3FF) / 1023f;
+                    g = ((v >> 10) & 0x3FF) / 1023f;
+                    b = ((v >> 20) & 0x3FF) / 1023f;
+                    return;
+                }
+            case 10:
+                {
+                    ushort* hp = (ushort*)(row + srcX * 8);
+                    r = (float)Mhc2ProfileBuilder.LinearToSrgb((float)BitConverter.UInt16BitsToHalf(hp[0]) * invWhiteScale);
+                    g = (float)Mhc2ProfileBuilder.LinearToSrgb((float)BitConverter.UInt16BitsToHalf(hp[1]) * invWhiteScale);
+                    b = (float)Mhc2ProfileBuilder.LinearToSrgb((float)BitConverter.UInt16BitsToHalf(hp[2]) * invWhiteScale);
+                    return;
+                }
+            default:
+                {
+                    uint v = *(uint*)(row + srcX * 4);
+                    b = (v & 0xFF) / 255f;
+                    g = ((v >> 8) & 0xFF) / 255f;
+                    r = ((v >> 16) & 0xFF) / 255f;
+                    return;
+                }
+        }
     }
 
     internal static unsafe double DetectHealthSilhouette(Bitmap bitmap)

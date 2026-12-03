@@ -15,6 +15,7 @@ internal static class SelfTests
     {
         TestToneCurve();
         TestFrameAnalyzerAndRoi();
+        TestRaidMenuDetection();
         TestAdaptiveSmootherHysteresisAndEma();
         TestAdaptiveControllerLifecycle();
         TestSettingsAndHotkeys();
@@ -113,6 +114,63 @@ internal static class SelfTests
         using var hudWhite = new SolidBrush(Color.FromArgb(180, 190, 195));
         g.FillRectangle(hudWhite, 14, h - 68, 70, 50);
         return bmp;
+    }
+
+    private static void TestRaidMenuDetection()
+    {
+        // 1. In-raid inventory: dark top bar + single bright active tab, dark bottom (no navbar)
+        using (var raidInv = new Bitmap(640, 360))
+        using (var g = Graphics.FromImage(raidInv))
+        {
+            g.Clear(Color.FromArgb(10, 11, 13));
+            g.FillRectangle(new SolidBrush(Color.FromArgb(20, 22, 26)), 0, 0, 640, 16);
+            g.FillRectangle(new SolidBrush(Color.FromArgb(220, 224, 228)), 58, 3, 56, 11); // active "ВЕЩИ" tab
+            var probe = RaidDetector.DetectRaidState(raidInv);
+            Require(probe.IsTopTabBarMenu, "In-raid inventory must detect top tab bar.");
+            Require(!probe.HasOutOfRaidBottomBar, "In-raid inventory must NOT detect out-of-raid bottom navbar.");
+            Require(probe.IsInRaidInventoryMenu, "In-raid inventory must be classified as IsInRaidInventoryMenu.");
+        }
+
+        // 2. Stash inventory: same top bar PLUS bottom out-of-raid navbar with white active tab pill
+        using (var stashInv = new Bitmap(640, 360))
+        using (var g = Graphics.FromImage(stashInv))
+        {
+            g.Clear(Color.FromArgb(10, 11, 13));
+            g.FillRectangle(new SolidBrush(Color.FromArgb(20, 22, 26)), 0, 0, 640, 16);
+            g.FillRectangle(new SolidBrush(Color.FromArgb(220, 224, 228)), 58, 3, 56, 11);
+            g.FillRectangle(new SolidBrush(Color.FromArgb(18, 20, 24)), 0, 348, 640, 12);
+            g.FillRectangle(new SolidBrush(Color.FromArgb(220, 224, 228)), 246, 350, 48, 10); // active "ПЕРСОНАЖ" pill
+            var probe = RaidDetector.DetectRaidState(stashInv);
+            Require(probe.HasOutOfRaidBottomBar, "Stash menu must detect out-of-raid bottom navbar.");
+            Require(!probe.IsInRaidInventoryMenu, "Stash menu must NOT be classified as IsInRaidInventoryMenu.");
+        }
+
+        // Variant 2: When EnableInDaylight=false, bright daylight locks to Neutral 1:1,
+        // ignores minor shaded glances, and wakes up only in genuinely dark interiors/night.
+        var preset = AppSettings.DefaultPresets()[0];
+        var dayOff = new AdaptiveSmoother { EnableInDaylight = false };
+        var sunnyStreet = new FrameStats(0.05, 0.10, 0.18, 0.34, 0.72, 0.85, 0.36, 4000, new int[256]);
+        var shadedFence = new FrameStats(0.03, 0.06, 0.10, 0.16, 0.45, 0.60, 0.20, 4000, new int[256]);
+        var darkBasement = new FrameStats(0.01, 0.02, 0.04, 0.09, 0.24, 0.35, 0.10, 4000, new int[256]);
+        Require(dayOff.UpdateTarget(sunnyStreet, preset) == CurveParams.Neutral,
+            "Bright daylight must lock strictly to Neutral 1:1 when EnableInDaylight is false.");
+        Require(dayOff.UpdateTarget(shadedFence, preset) == CurveParams.Neutral,
+            "Looking at a shaded fence during a daylight raid must remain locked at 1:1 (hysteresis).");
+        var basementTarget = dayOff.UpdateTarget(darkBasement, preset);
+        Require(basementTarget.ShadowLift > 0.15,
+            $"Entering a genuinely dark basement/night scene must wake up adaptation, got SL={basementTarget.ShadowLift:F3}.");
+        Require(dayOff.UpdateTarget(sunnyStreet, preset) == CurveParams.Neutral,
+            "Stepping back out into bright daylight must return target to Neutral 1:1.");
+
+        // 3. Bright daylight sky + snowy bottom: must NOT falsely trigger either menu detector
+        using (var brightOutdoor = new Bitmap(640, 360))
+        using (var g = Graphics.FromImage(brightOutdoor))
+        {
+            g.Clear(Color.FromArgb(210, 215, 220));
+            var probe = RaidDetector.DetectRaidState(brightOutdoor);
+            Require(!probe.IsTopTabBarMenu, "Bright outdoor sky must not trigger IsTopTabBarMenu.");
+            Require(!probe.HasOutOfRaidBottomBar, "Bright snowy ground must not trigger HasOutOfRaidBottomBar.");
+        }
     }
 
     private static void TestAdaptiveSmootherHysteresisAndEma()

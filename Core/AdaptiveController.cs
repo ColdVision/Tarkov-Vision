@@ -6,24 +6,54 @@ internal sealed class AdaptiveSmoother
     private VisionPreset? lastPreset;
     private CurveParams target = CurveParams.Neutral;
     private CurveParams current = CurveParams.Neutral;
+    private bool daylightSuppressed;
 
     internal CurveParams Current => current;
     internal CurveParams Target => target;
+    internal bool EnableInDaylight { get; set; } = true;
+    internal bool IsDaylightSuppressed => daylightSuppressed;
 
     internal void Reset(CurveParams? initial = null)
     {
         anchoredStats = null;
         lastPreset = null;
+        daylightSuppressed = false;
         var val = initial ?? CurveParams.Neutral;
         target = val;
         current = val;
+    }
+
+    private bool ShouldSuppressDaylight(in FrameStats stats)
+    {
+        if (EnableInDaylight)
+        {
+            daylightSuppressed = false;
+            return false;
+        }
+
+        if (!daylightSuppressed)
+        {
+            // Lock to 1:1 on bright outdoor daylight scenes
+            if (stats.MedianP50 >= 0.19 || (stats.ShadowP >= 0.11 && stats.MedianP50 >= 0.16))
+                daylightSuppressed = true;
+        }
+        else
+        {
+            // Wake up only when entering genuinely dark interiors / bunkers / night raids
+            if (stats.MedianP50 <= 0.125 && stats.ShadowP <= 0.085)
+                daylightSuppressed = false;
+        }
+
+        return daylightSuppressed;
     }
 
     internal CurveParams ForceTarget(in FrameStats stats, VisionPreset preset, bool snapMostly = false)
     {
         anchoredStats = stats;
         lastPreset = preset;
-        target = ComputeTarget(stats, preset);
+        target = (!preset.IsManual && ShouldSuppressDaylight(stats))
+            ? CurveParams.Neutral
+            : ComputeTarget(stats, preset);
         if (snapMostly)
             current = CurveParams.Lerp(current, target, 0.80);
         return target;
@@ -33,9 +63,18 @@ internal sealed class AdaptiveSmoother
     {
         if (preset.IsManual)
         {
+            daylightSuppressed = false;
             anchoredStats = stats;
             lastPreset = preset;
             target = ComputeTarget(stats, preset);
+            return target;
+        }
+
+        if (ShouldSuppressDaylight(stats))
+        {
+            anchoredStats = stats;
+            lastPreset = preset;
+            target = CurveParams.Neutral;
             return target;
         }
 
@@ -357,6 +396,16 @@ internal sealed class AdaptiveController : IDisposable
                 int vib = AdaptiveSmoother.ComputeEffectiveVibrance(lastStats, preset);
                 ApplyOutputsLocked(smoother.Current, vib, preset, force: true);
             }
+        }
+    }
+
+    internal void SetEnableInDaylight(bool enable, VisionPreset preset)
+    {
+        lock (sync)
+        {
+            smoother.EnableInDaylight = enable;
+            if (!disposed && enabled && lastStats.SampleCount > 0)
+                smoother.ForceTarget(lastStats, preset, snapMostly: false);
         }
     }
 

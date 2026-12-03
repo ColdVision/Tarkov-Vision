@@ -104,7 +104,7 @@ internal static class Program
             }
         }
 
-        if (args.Length >= 2 && args[0] is "--self-test" or "--probe" or "--dxgi-check" or "--roundtrip" or "--ui-check" or "--tray-check" or "--bench-refs")
+        if (args.Length >= 2 && args[0] is "--self-test" or "--probe" or "--dxgi-check" or "--roundtrip" or "--ui-check" or "--tray-check" or "--bench-refs" or "--raid-check")
         {
             try
             {
@@ -116,6 +116,12 @@ internal static class Program
                     "--roundtrip" => VerifyHardwareRoundtrip(),
                     "--ui-check" => CheckUi(args[1] + ".png"),
                     "--tray-check" => CheckTray(),
+                    "--raid-check" => string.Join(Environment.NewLine, args.Skip(2).Select(p =>
+                    {
+                        using var bmp = new Bitmap(p);
+                        var r = RaidDetector.DetectRaidState(bmp);
+                        return $"{Path.GetFileName(p)}: Sil={r.SilhouetteScore:F3} TopTab={r.IsTopTabBarMenu} OutOfRaidBar={r.HasOutOfRaidBottomBar} InRaidInv={r.IsInRaidInventoryMenu}";
+                    })),
                     "--bench-refs" => SelfTests.BenchmarkReferenceScreenshots(
                         args.Skip(2).Where(a => !a.StartsWith("--out=")).ToArray(),
                         args.FirstOrDefault(a => a.StartsWith("--out="))?[6..]),

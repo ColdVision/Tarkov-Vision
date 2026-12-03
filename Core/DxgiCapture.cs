@@ -208,13 +208,13 @@ internal sealed unsafe class DxgiCapture : IDisposable
         int highlightPercentile,
         bool detectSilhouette,
         out FrameStats stats,
-        out double silhouetteScore,
+        out RaidProbeResult raidProbe,
         out string? error,
         double sdrWhiteScale = 1.0,
         RoiMargins? roiMargins = null)
     {
         stats = FrameStats.Empty;
-        silhouetteScore = 0.0;
+        raidProbe = default;
         error = null;
         if (disposed || duplication == 0)
         {
@@ -293,7 +293,7 @@ internal sealed unsafe class DxgiCapture : IDisposable
                 roiMargins);
             if (detectSilhouette)
             {
-                silhouetteScore = RaidDetector.DetectHealthSilhouette(
+                raidProbe = RaidDetector.DetectRaidState(
                     (byte*)mapped.pData,
                     (int)mapped.RowPitch,
                     (int)stagingWidth,

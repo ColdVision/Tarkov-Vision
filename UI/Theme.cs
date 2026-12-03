@@ -587,3 +587,74 @@ internal sealed class VisionMenuRenderer : ToolStripProfessionalRenderer
         base.OnRenderItemText(e);
     }
 }
+
+internal sealed class VisionToggleSwitch : Control
+{
+    private bool isChecked;
+    private bool hovered;
+
+    internal event EventHandler? CheckedChanged;
+
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal bool Checked
+    {
+        get => isChecked;
+        set
+        {
+            if (isChecked == value) return;
+            isChecked = value;
+            Invalidate();
+            CheckedChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    internal VisionToggleSwitch()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        Font = new Font("Segoe UI Semibold", 8.8F);
+        Cursor = Cursors.Hand;
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);
+        if (e.Button == MouseButtons.Left)
+            Checked = !Checked;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? Theme.Surface);
+        var prev = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        float scale = DeviceDpi / 96f;
+        int trackW = (int)Math.Round(36 * scale);
+        int trackH = (int)Math.Round(20 * scale);
+        int pad = (int)Math.Round(3 * scale);
+        int trackX = 2;
+        int trackY = (Height - trackH) / 2;
+        var trackRect = new Rectangle(trackX, trackY, trackW, trackH);
+
+        Color trackFill = isChecked ? Theme.Accent : hovered ? Theme.Hover : Theme.Field;
+        Color trackBorder = isChecked ? Theme.Accent : hovered ? Theme.Accent : Theme.Line;
+        Theme.Box(g, trackRect, trackH / 2, trackFill, trackBorder);
+
+        int knob = trackH - pad * 2;
+        int knobX = isChecked ? trackRect.Right - pad - knob : trackRect.Left + pad;
+        int knobY = trackRect.Top + pad;
+        using (var knobBrush = new SolidBrush(isChecked ? Color.FromArgb(0x0D, 0x16, 0x18) : Theme.Text))
+            g.FillEllipse(knobBrush, knobX, knobY, knob, knob);
+
+        g.SmoothingMode = prev;
+
+        int textX = trackRect.Right + (int)Math.Round(8 * scale);
+        var textRect = new Rectangle(textX, 0, Math.Max(1, Width - textX), Height);
+        Color ink = isChecked || hovered ? Theme.Text : Theme.Muted;
+        TextRenderer.DrawText(g, Text, Font, textRect, ink,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+    }
+}

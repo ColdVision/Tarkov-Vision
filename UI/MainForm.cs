@@ -36,6 +36,7 @@ internal sealed class MainForm : Form
     private FileSystemWatcher? settingsWatcher;
     private long lastSelfSaveMs;
     private volatile bool raidSilhouettePresent;
+    private volatile bool raidInventoryOpen;
     private long lastSilhouetteSeenMs;
     private bool activationGateOpen = true;
     private bool engineOutputApplied;
@@ -55,6 +56,7 @@ internal sealed class MainForm : Form
     // Header & Tabs
     private SegmentedTabBar tabBar = null!;
     private VisionButton autoToggleBtn = null!;
+    private VisionToggleSwitch daylightToggle = null!;
     private VisionButton langBtn = null!;
     private GitHubButton githubBtn = null!;
     private readonly ToolTip uiTips = new();
@@ -113,6 +115,8 @@ internal sealed class MainForm : Form
         controller = testMode
             ? new AdaptiveController(_ => new NoOpDisplayOutput())
             : new AdaptiveController();
+        controller.SetEnableInDaylight(settings.EnableInDaylight, settings.GetActivePreset());
+        obsSmoother.EnableInDaylight = settings.EnableInDaylight;
 
         tray.ContextMenuStrip = trayMenu;
         trayMenu.Renderer = new VisionMenuRenderer();
@@ -365,9 +369,40 @@ internal sealed class MainForm : Form
         valRolloff = AddStatTile(telemetryGrid, 2, 1, () => Language.Text("Срез светов", "Roll-off"), Theme.Accent);
         leftLayout.Controls.Add(telemetryGrid, 0, 2);
 
-        autoToggleBtn = new VisionButton(primary: true) { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 2), Name = "AutoToggle" };
+        var leftActionRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        leftActionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        leftActionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 152));
+        leftActionRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        autoToggleBtn = new VisionButton(primary: true) { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 10, 2), Name = "AutoToggle" };
         autoToggleBtn.Click += (_, _) => ToggleAutoEnabled();
-        leftLayout.Controls.Add(autoToggleBtn, 0, 3);
+
+        daylightToggle = new VisionToggleSwitch
+        {
+            Dock = DockStyle.Fill,
+            Margin = new Padding(2, 2, 0, 2),
+            Name = "DaylightToggle",
+            Checked = settings.EnableInDaylight
+        };
+        languageUpdates.Add(() =>
+        {
+            daylightToggle.Text = Language.Text("Включать днём", "Daytime");
+            uiTips.SetToolTip(daylightToggle, Language.Text(
+                "Если выключено — на светлых дневных сценах яркость остаётся 1:1, а в тёмных помещениях и ночью адаптация включается автоматически.",
+                "When off, bright daylight scenes stay 1:1 while dark interiors and night raids adapt automatically."));
+        });
+        daylightToggle.CheckedChanged += (_, _) =>
+        {
+            if (loadingUi) return;
+            settings.EnableInDaylight = daylightToggle.Checked;
+            controller.SetEnableInDaylight(settings.EnableInDaylight, settings.GetActivePreset());
+            obsSmoother.EnableInDaylight = settings.EnableInDaylight;
+            SaveSettingsSafe();
+        };
+
+        leftActionRow.Controls.Add(autoToggleBtn, 0, 0);
+        leftActionRow.Controls.Add(daylightToggle, 1, 0);
+        leftLayout.Controls.Add(leftActionRow, 0, 3);
         mainGrid.Controls.Add(leftCard, 0, 2);
 
         // --- Right Card: Presets, Limits, Hotkey ---
@@ -1026,6 +1061,7 @@ internal sealed class MainForm : Form
                 if (!testMode && settings.ActivationMode != ActivationMode.Always && !RaidDetector.IsTarkovForegroundWindow())
                 {
                     raidSilhouettePresent = false;
+                    raidInventoryOpen = false;
                     if (token.WaitHandle.WaitOne(250))
                         break;
                     continue;
@@ -1058,7 +1094,7 @@ internal sealed class MainForm : Form
                     preset.HighlightPercentile,
                     needSilhouette,
                     out var stats,
-                    out double silhouetteScore,
+                    out RaidProbeResult raidProbe,
                     out string? error,
                     sdrWhiteScale,
                     settings.GetRoiMargins());
@@ -1066,24 +1102,48 @@ internal sealed class MainForm : Form
                 if (outcome == CaptureOutcome.Captured)
                 {
                     captureWarning = null;
+                    bool freezeCurve = false;
                     if (needSilhouette)
                     {
                         long nowMs = Environment.TickCount64;
                         double threshold = raidSilhouettePresent ? RaidDetector.HoldThreshold : RaidDetector.EnterThreshold;
-                        if (silhouetteScore >= threshold)
+                        if (raidProbe.SilhouetteScore >= threshold && !raidProbe.HasOutOfRaidBottomBar)
                         {
                             raidSilhouettePresent = true;
+                            raidInventoryOpen = false;
                             lastSilhouetteSeenMs = nowMs;
                         }
-                        else if (nowMs - lastSilhouetteSeenMs > 300)
+                        else if (raidProbe.HasOutOfRaidBottomBar)
+                        {
+                            // Stash / Hideout / Traders / Flea / Main menu: always restore standard 1:1
+                            raidSilhouettePresent = false;
+                            raidInventoryOpen = false;
+                        }
+                        else if (raidSilhouettePresent && raidProbe.IsInRaidInventoryMenu)
+                        {
+                            // In-raid Tab menu (Inventory / Health / Tasks / Map / Loot):
+                            // keep raid active and freeze the current curve (no reset, no dark-menu brightening)
+                            raidInventoryOpen = true;
+                            lastSilhouetteSeenMs = nowMs;
+                            freezeCurve = true;
+                        }
+                        else if (nowMs - lastSilhouetteSeenMs > 450)
                         {
                             raidSilhouettePresent = false;
+                            raidInventoryOpen = false;
+                        }
+                        else if (raidInventoryOpen)
+                        {
+                            freezeCurve = true;
                         }
                     }
 
-                    controller.PushStats(stats, preset);
-                    var obsPreset = GetObsSettings().EffectiveCurve.ToPreset(preset);
-                    obsSmoother.UpdateTarget(stats, obsPreset);
+                    if (!freezeCurve)
+                    {
+                        controller.PushStats(stats, preset);
+                        var obsPreset = GetObsSettings().EffectiveCurve.ToPreset(preset);
+                        obsSmoother.UpdateTarget(stats, obsPreset);
+                    }
                 }
                 else if (outcome == CaptureOutcome.AccessLost)
                 {
@@ -1371,8 +1431,8 @@ internal sealed class MainForm : Form
 
         autoToggleBtn.SetPrimary(active);
         autoToggleBtn.Text = active
-            ? Language.Text("Адаптация: ВКЛ", "Vision: ON")
-            : Language.Text("Адаптация: ВЫКЛ", "Vision: OFF");
+            ? Language.Text("Отключить", "Disable")
+            : Language.Text("Включить", "Enable");
 
         if (selectedDisplay is null)
         {
@@ -1783,10 +1843,17 @@ internal sealed class MainForm : Form
                 settings.CaptureHz = reloaded.CaptureHz;
                 settings.RoiMode = reloaded.RoiMode;
                 settings.SetRoiMargins(reloaded.GetRoiMargins());
+                settings.EnableInDaylight = reloaded.EnableInDaylight;
                 settings.ActivationMode = reloaded.ActivationMode;
+
+                controller.SetEnableInDaylight(settings.EnableInDaylight, settings.GetActivePreset());
+                obsSmoother.EnableInDaylight = settings.EnableInDaylight;
 
                 if (uiBuilt)
                 {
+                    loadingUi = true;
+                    daylightToggle.Checked = settings.EnableInDaylight;
+                    loadingUi = false;
                     LoadPresetIntoEditor(settings.GetActivePreset());
                     roiPanel?.LoadMargins(settings.GetRoiMargins());
                 }
