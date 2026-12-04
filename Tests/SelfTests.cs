@@ -22,7 +22,86 @@ internal static class SelfTests
         TestDisplayDiagnostics();
         TestObsLutAndSettings();
         TestHdrMhc2Profile();
-        return "OK: ToneCurve (monotonicity/rolloff), ROI mask, percentile interpolation, asymmetric EMA + hysteresis, controller restore, settings/hotkeys, display diagnostics, OBS 3D LUT & DPAPI settings, HDR/ACM MHC2 ICC profile.";
+        TestConcurrencyAndReliability();
+        return "OK: ToneCurve (monotonicity/rolloff), ROI mask, percentile interpolation, asymmetric EMA + hysteresis, controller restore, settings/hotkeys, display diagnostics, OBS 3D LUT & DPAPI settings, HDR/ACM MHC2 ICC profile, HDR rebake/OBS retry/capture-gen concurrency.";
+    }
+
+    private static void TestConcurrencyAndReliability()
+    {
+        TestHdrRebakeScheduling();
+        TestObsRetry();
+        TestCaptureGeneration();
+    }
+
+    private static void TestHdrRebakeScheduling()
+    {
+        var preset = AppSettings.DefaultPresets()[0];
+        using (var pending = new HdrBankRebakeScheduler("A", 500, (_, _, _) => true))
+        {
+            pending.Request("B", preset);
+            pending.Request("A", preset);
+            Require(pending.IsIdle && pending.CommittedKey == "A", "Returning to the committed HDR bank must cancel a pending write.");
+        }
+
+        using var startedB = new ManualResetEventSlim();
+        using var releaseB = new ManualResetEventSlim();
+        int writes = 0;
+        using var running = new HdrBankRebakeScheduler("A", 0, (key, _, isSuperseded) =>
+        {
+            Interlocked.Increment(ref writes);
+            if (key == "B")
+            {
+                startedB.Set();
+                if (!releaseB.Wait(TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Timed out waiting to resume the simulated HDR write.");
+            }
+            return !isSuperseded();
+        });
+
+        running.Request("B", preset);
+        try
+        {
+            Require(startedB.Wait(TimeSpan.FromSeconds(5)), "The simulated HDR write did not start.");
+            running.Request("A", preset);
+            running.Request("A", preset);
+        }
+        finally
+        {
+            releaseB.Set();
+        }
+
+        Require(SpinWait.SpinUntil(() => running.IsIdle, TimeSpan.FromSeconds(5)),
+            "The HDR write worker did not finish.");
+        Require(running.CommittedKey == "A" && Volatile.Read(ref writes) == 2,
+            "Returning to A during B must rebuild A exactly once.");
+    }
+
+    private static void TestObsRetry()
+    {
+        var gate = new ObsSyncGate();
+        var neutral = CurveParams.Neutral;
+        var desired = neutral with { Gamma = 1.2 };
+        gate.MarkApplied(neutral, 50);
+        Require(gate.ShouldQueue(desired, 50, 1000, force: false), "OBS should queue the new curve.");
+        gate.MarkFailed(1100);
+        Require(gate.IsInBackoff(4099) && !gate.ShouldQueue(desired, 50, 4099, force: false),
+            "Queued and new OBS updates must respect the failure backoff.");
+        Require(!gate.IsInBackoff(4100) && gate.ShouldQueue(desired, 50, 4100, force: false),
+            "OBS should retry an unchanged desired curve after backoff.");
+        gate.MarkApplied(desired, 50);
+        Require(!gate.ShouldQueue(desired, 50, 5000, force: false), "OBS should skip an already confirmed curve.");
+    }
+
+    private static void TestCaptureGeneration()
+    {
+        var gate = new CaptureGenerationGate();
+        long oldGeneration = gate.NextGeneration();
+        long currentGeneration = gate.NextGeneration();
+        int published = 0;
+        Require(!gate.TryPublish(oldGeneration, () => published = -1) && published == 0,
+            "A delayed capture worker must not publish after switching monitors.");
+        Require(gate.TryPublish(currentGeneration, () => published = 1) && published == 1,
+            "The current capture worker must be able to publish.");
     }
 
     private static void TestToneCurve()
@@ -252,6 +331,23 @@ internal static class SelfTests
             Require(!mockOutput.CurrentRamp.SequenceEqual(mockOutput.Baseline), "Re-enabled controller should adapt again.");
         }
 
+        // Regression test: SDR output WITHOUT vibrance support (AMD/Intel) must perform 0 gamma writes on a static scene after stabilization
+        var noVibOutput = new MockDisplayOutput(supportsVibrance: false);
+        using (var ctrl = new AdaptiveController(_ => noVibOutput))
+        {
+            ctrl.BindDisplay(display);
+            ctrl.SetEnabled(true, preset);
+            var dark = new FrameStats(0.018, 0.02, 0.025, 0.03, 0.05, 0.10, 0.03, 5000, new int[256]);
+            ctrl.PushStats(dark, preset);
+            for (int i = 0; i < 300; i++)
+                ctrl.TickSmooth(0.033, preset);
+            int writesAfterStabilize = noVibOutput.WriteGammaCount;
+            for (int i = 0; i < 300; i++)
+                ctrl.TickSmooth(0.033, preset);
+            Require(noVibOutput.WriteGammaCount == writesAfterStabilize,
+                $"Static SDR scene without vibrance must emit 0 extra WriteGamma calls, got {noVibOutput.WriteGammaCount - writesAfterStabilize}.");
+        }
+
         Require(mockOutput.CurrentRamp.SequenceEqual(mockOutput.Baseline),
             "Disposing controller must immediately restore exact baseline gamma ramp.");
         Require(mockOutput.Vibrance == mockOutput.InitialVibrance,
@@ -476,15 +572,25 @@ internal static class SelfTests
 
     private sealed class MockDisplayOutput : IDisplayOutput
     {
+        private readonly bool supportsVibrance;
         internal ushort[] Baseline { get; } = Enumerable.Range(0, 768).Select(i => (ushort)(i % 256 * 257)).ToArray();
         internal ushort[] CurrentRamp { get; private set; }
         internal int InitialVibrance { get; } = 50;
         internal int Vibrance { get; private set; } = 50;
+        internal int WriteGammaCount { get; private set; }
 
-        internal MockDisplayOutput() => CurrentRamp = (ushort[])Baseline.Clone();
+        internal MockDisplayOutput(bool supportsVibrance = true)
+        {
+            this.supportsVibrance = supportsVibrance;
+            CurrentRamp = (ushort[])Baseline.Clone();
+        }
         public ushort[] ReadGamma() => (ushort[])CurrentRamp.Clone();
-        public void WriteGamma(ushort[] ramp, ushort[]? baseline = null) => CurrentRamp = (ushort[])ramp.Clone();
-        public int? ReadVibrancePercent() => Vibrance;
+        public void WriteGamma(ushort[] ramp, ushort[]? baseline = null)
+        {
+            WriteGammaCount++;
+            CurrentRamp = (ushort[])ramp.Clone();
+        }
+        public int? ReadVibrancePercent() => supportsVibrance ? Vibrance : null;
         public void WriteVibrancePercent(int percent) => Vibrance = percent;
         public void RestoreVibrance() => Vibrance = InitialVibrance;
         public void Dispose() { }

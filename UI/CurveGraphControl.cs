@@ -17,7 +17,11 @@ internal sealed class CurveGraphControl : Control
 
     private CurveParams activeCurve = CurveParams.Neutral;
     private CurveParams maxCapCurve = CurveParams.Neutral;
-    private FrameStats stats = FrameStats.Empty;
+    private double shadowP;
+    private double highlightP;
+    private int sampleCount;
+    private bool hasHistogram;
+    private long lastStatsVersion = -1;
     private bool isEnabled = true;
 
     internal CurveGraphControl()
@@ -27,19 +31,41 @@ internal sealed class CurveGraphControl : Control
         BackColor = Theme.Surface;
     }
 
-    internal void UpdateState(in CurveParams active, in CurveParams cap, in FrameStats frameStats, bool enabled)
+    internal void UpdateState(in CurveParams active, in CurveParams cap, in FrameStats frameStats, bool enabled, long statsVersion = 0)
     {
         if (isEnabled == enabled
             && active.MaxDelta(activeCurve) < 0.0005
             && cap.MaxDelta(maxCapCurve) < 0.0005
-            && ReferenceEquals(stats.Histogram256, frameStats.Histogram256)
-            && stats.SampleCount == frameStats.SampleCount)
+            && lastStatsVersion == statsVersion
+            && sampleCount == frameStats.SampleCount)
             return;
 
         activeCurve = active;
         maxCapCurve = cap;
-        stats = frameStats;
+        shadowP = frameStats.ShadowP;
+        highlightP = frameStats.HighlightP;
+        sampleCount = frameStats.SampleCount;
+        lastStatsVersion = statsVersion;
         isEnabled = enabled;
+
+        // Snapshot grouped & normalized histogram bars here so OnPaint never reads a shared Histogram256 array.
+        Array.Clear(groupedBins);
+        hasHistogram = false;
+        if (frameStats.SampleCount > 0 && frameStats.Histogram256 is { Length: 256 } hist)
+        {
+            double maxBin = 1.0;
+            for (int i = 0; i < 256; i++)
+            {
+                int b = Math.Min(HistBins - 1, i * HistBins / 256);
+                groupedBins[b] += hist[i];
+            }
+            for (int b = 0; b < HistBins; b++)
+                if (groupedBins[b] > maxBin) maxBin = groupedBins[b];
+            for (int b = 0; b < HistBins; b++)
+                groupedBins[b] = Math.Sqrt(groupedBins[b] / maxBin);
+            hasHistogram = true;
+        }
+
         Invalidate();
     }
 
@@ -82,26 +108,14 @@ internal sealed class CurveGraphControl : Control
             }
         }
 
-        // Histogram bars in background
-        if (stats.SampleCount > 0 && stats.Histogram256.Length == 256)
+        // Histogram bars in background (pre-snapshotted in UpdateState)
+        if (hasHistogram)
         {
-            Array.Clear(groupedBins);
-            double maxBin = 1;
-            for (int i = 0; i < 256; i++)
-            {
-                int b = Math.Min(HistBins - 1, i * HistBins / 256);
-                groupedBins[b] += stats.Histogram256[i];
-            }
-            for (int b = 0; b < HistBins; b++)
-                if (groupedBins[b] > maxBin) maxBin = groupedBins[b];
-
             using var histBrush = new SolidBrush(Color.FromArgb(46, Theme.Accent));
             float barW = plot.Width / (float)HistBins;
             for (int b = 0; b < HistBins; b++)
             {
-                // Mild sqrt compression so spikes don't crush dark histogram bars visually
-                double norm = Math.Sqrt(groupedBins[b] / maxBin);
-                float bh = (float)(norm * plot.Height * 0.42);
+                float bh = (float)(groupedBins[b] * plot.Height * 0.42);
                 if (bh >= 1f)
                     g.FillRectangle(histBrush, plot.Left + b * barW, plot.Bottom - bh, Math.Max(1f, barW - 1f), bh);
             }
@@ -116,10 +130,10 @@ internal sealed class CurveGraphControl : Control
             g.DrawLine(idPen, plot.Left, plot.Bottom, plot.Right, plot.Top);
 
         // Shadow & Highlight percentile markers
-        if (stats.SampleCount > 0)
+        if (sampleCount > 0)
         {
-            DrawPercentileLine(g, plot, stats.ShadowP, Theme.ShadowMarker, "P20");
-            DrawPercentileLine(g, plot, stats.HighlightP, Theme.Warning, "P95");
+            DrawPercentileLine(g, plot, shadowP, Theme.ShadowMarker, "P20");
+            DrawPercentileLine(g, plot, highlightP, Theme.Warning, "P95");
         }
 
         // Max cap envelope (dashed subtle teal)

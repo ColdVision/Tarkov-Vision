@@ -28,7 +28,6 @@ internal sealed unsafe class DxgiCapture : IDisposable
 
     private readonly string targetDeviceName;
     private readonly bool preferHdrFp16;
-    private readonly int[] reusableHist = new int[256];
     private nint d3dDevice;
     private nint d3dContext;
     private nint duplication;
@@ -72,6 +71,137 @@ internal sealed unsafe class DxgiCapture : IDisposable
         {
             detail = ex.Message;
             return false;
+        }
+    }
+
+    internal static string RunBenchmark(DisplayInfo display, int targetFrames = 32)
+    {
+        using var cap = new DxgiCapture(display.Source, preferHdrFp16: display.Hdr);
+        var acqList = new List<double>(targetFrames);
+        var mapList = new List<double>(targetFrames);
+        var anaList = new List<double>(targetFrames);
+        var totList = new List<double>(targetFrames);
+        var swTotal = System.Diagnostics.Stopwatch.StartNew();
+
+        // Warm up 2 frames (allocates staging texture on frame 1)
+        int warmed = 0;
+        while (warmed < 2 && swTotal.Elapsed.TotalSeconds < 3.0)
+        {
+            if (cap.TryCaptureTimed(RoiMode.TarkovMasked, 20, 95, true, display.SdrWhiteScale, out _, out _, out _, out _) == CaptureOutcome.Captured)
+                warmed++;
+            else
+                Thread.Sleep(20);
+        }
+
+        while (totList.Count < targetFrames && swTotal.Elapsed.TotalSeconds < 12.0)
+        {
+            var outcome = cap.TryCaptureTimed(RoiMode.TarkovMasked, 20, 95, true, display.SdrWhiteScale,
+                out double acqMs, out double mapMs, out double anaMs, out string? err);
+            if (outcome == CaptureOutcome.Captured)
+            {
+                acqList.Add(acqMs);
+                mapList.Add(mapMs);
+                anaList.Add(anaMs);
+                totList.Add(acqMs + mapMs + anaMs);
+                Thread.Sleep(240); // ~4 Hz target cadence
+            }
+            else if (outcome is CaptureOutcome.AccessLost or CaptureOutcome.Failed)
+            {
+                return $"DXGI bench error: {err ?? outcome.ToString()}";
+            }
+            else
+            {
+                Thread.Sleep(25);
+            }
+        }
+
+        if (totList.Count == 0)
+            return $"DXGI bench: 0 new frames captured on {display.Name} ({display.Source}) during 12s (desktop completely static).";
+
+        static string Fmt(List<double> v)
+        {
+            var s = v.OrderBy(x => x).ToList();
+            double avg = s.Average();
+            double p50 = s[s.Count / 2];
+            double p95 = s[Math.Min(s.Count - 1, (int)Math.Floor(s.Count * 0.95))];
+            double max = s[^1];
+            return $"avg={avg:F2}ms  p50={p50:F2}ms  p95={p95:F2}ms  max={max:F2}ms";
+        }
+
+        double totalAvg = totList.Average();
+        double cycleDutyAt4Hz = totalAvg * 4.0 / 10.0; // (ms/frame * 4 frames/s) / 1000ms * 100%
+        int bpp = cap.stagingFormat == 10 ? 8 : 4;
+        double frameMiB = cap.stagingWidth * (double)cap.stagingHeight * bpp / (1024.0 * 1024.0);
+
+        return string.Join(Environment.NewLine, [
+            $"Display: {display.Name} ({display.Source}) | HDR={display.Hdr} | Resolution={cap.stagingWidth}x{cap.stagingHeight} | DXGI_FORMAT={cap.stagingFormat} ({frameMiB:F1} MiB/frame, {frameMiB * 4:F1} MiB/s @ 4 Hz)",
+            $"Frames captured: {totList.Count} (with full ROI + RaidDetector)",
+            $"  Acquire+CopyResource : {Fmt(acqList)}",
+            $"  Map (GPU->CPU wait)  : {Fmt(mapList)}",
+            $"  Analyze+Raid+Unmap   : {Fmt(anaList)}",
+            $"  TOTAL per frame      : {Fmt(totList)}",
+            $"  Wall-clock cycle duty @ 4 Hz (incl. GPU->CPU Map wait): {cycleDutyAt4Hz:F2}%"
+        ]);
+    }
+
+    private CaptureOutcome TryCaptureTimed(
+        RoiMode roi, int shadowPercentile, int highlightPercentile, bool detectSilhouette, double sdrWhiteScale,
+        out double acqCopyMs, out double mapMs, out double analyzeMs, out string? error)
+    {
+        acqCopyMs = mapMs = analyzeMs = 0;
+        error = null;
+        if (disposed || duplication == 0) { error = "Disposed"; return CaptureOutcome.Failed; }
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int hr = AcquireNextFrame(duplication, 0, out DxgiOutDuplFrameInfo info, out nint resource);
+        if ((uint)hr == DXGI_ERROR_WAIT_TIMEOUT) return CaptureOutcome.NoNewFrame;
+        if ((uint)hr == DXGI_ERROR_ACCESS_LOST) { error = "ACCESS_LOST"; return CaptureOutcome.AccessLost; }
+        if (hr < 0) { error = $"AcquireNextFrame 0x{hr:X8}"; return CaptureOutcome.Failed; }
+
+        try
+        {
+            if (info.LastPresentTime == 0 || resource == 0) return CaptureOutcome.NoNewFrame;
+            Guid texIid = IidID3D11Texture2D;
+            hr = QueryInterface(resource, ref texIid, out nint frameTex);
+            if (hr < 0 || frameTex == 0) { error = $"QI 0x{hr:X8}"; return CaptureOutcome.Failed; }
+            try
+            {
+                Tex2DGetDesc(frameTex, out D3D11Texture2DDesc desc);
+                EnsureStagingTexture(desc.Width, desc.Height, desc.Format);
+                ContextCopyResource(d3dContext, stagingTexture, frameTex);
+            }
+            finally { Release(frameTex); }
+        }
+        finally
+        {
+            if (resource != 0) Release(resource);
+            ReleaseFrame(duplication);
+        }
+        acqCopyMs = sw.Elapsed.TotalMilliseconds;
+
+        sw.Restart();
+        hr = ContextMap(d3dContext, stagingTexture, 0, D3D11_MAP_READ, 0, out D3D11MappedSubresource mapped);
+        mapMs = sw.Elapsed.TotalMilliseconds;
+        if (hr < 0 || mapped.pData == 0) { error = $"Map 0x{hr:X8}"; return CaptureOutcome.Failed; }
+
+        sw.Restart();
+        try
+        {
+            var stats = FrameAnalyzer.AnalyzePointer(
+                (byte*)mapped.pData, (int)mapped.RowPitch, (int)stagingWidth, (int)stagingHeight,
+                stagingFormat, roi, shadowPercentile, highlightPercentile, sdrWhiteScale: sdrWhiteScale);
+            if (detectSilhouette)
+            {
+                _ = RaidDetector.DetectRaidState(
+                    (byte*)mapped.pData, (int)mapped.RowPitch, (int)stagingWidth, (int)stagingHeight,
+                    stagingFormat, sdrWhiteScale);
+            }
+            return stats.SampleCount > 0 ? CaptureOutcome.Captured : CaptureOutcome.NoNewFrame;
+        }
+        finally
+        {
+            ContextUnmap(d3dContext, stagingTexture, 0);
+            analyzeMs = sw.Elapsed.TotalMilliseconds;
         }
     }
 
@@ -288,9 +418,8 @@ internal sealed unsafe class DxgiCapture : IDisposable
                 roi,
                 shadowPercentile,
                 highlightPercentile,
-                reusableHist,
-                sdrWhiteScale,
-                roiMargins);
+                sdrWhiteScale: sdrWhiteScale,
+                roiMargins: roiMargins);
             if (detectSilhouette)
             {
                 raidProbe = RaidDetector.DetectRaidState(

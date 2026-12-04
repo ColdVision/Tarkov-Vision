@@ -297,6 +297,7 @@ internal sealed class AdaptiveController : IDisposable
     private int? lastAppliedVibrance;
     private CurveParams lastAppliedCurve = CurveParams.Neutral;
     private FrameStats lastStats = FrameStats.Empty;
+    private long statsVersion;
     private bool enabled;
     private bool disposed;
 
@@ -307,10 +308,10 @@ internal sealed class AdaptiveController : IDisposable
             : new HardwareDisplayOutput(d, Vibrance.TryCreate()));
     }
 
-    internal (bool Enabled, DisplayInfo? Display, FrameStats Stats, CurveParams Current, CurveParams Target, ushort[]? Baseline) Snapshot()
+    internal (bool Enabled, DisplayInfo? Display, FrameStats Stats, CurveParams Current, CurveParams Target, ushort[]? Baseline, long StatsVersion) Snapshot()
     {
         lock (sync)
-            return (enabled, activeDisplay, lastStats, smoother.Current, smoother.Target, baselineRamp);
+            return (enabled, activeDisplay, lastStats, smoother.Current, smoother.Target, baselineRamp, statsVersion);
     }
 
     internal void BindDisplay(DisplayInfo? display, bool forceRebind = false)
@@ -414,6 +415,7 @@ internal sealed class AdaptiveController : IDisposable
         lock (sync)
         {
             lastStats = stats;
+            statsVersion++;
             if (enabled)
                 smoother.UpdateTarget(stats, preset);
         }
@@ -431,8 +433,12 @@ internal sealed class AdaptiveController : IDisposable
 
             var next = smoother.Step(dtSeconds, preset);
             int targetVibrance = AdaptiveSmoother.ComputeEffectiveVibrance(lastStats, preset);
-            if (next.MaxDelta(lastAppliedCurve) >= 0.002 || lastAppliedVibrance != targetVibrance)
-                ApplyOutputsLocked(next, targetVibrance, preset);
+            bool curveChanged = next.MaxDelta(lastAppliedCurve) >= 0.002;
+            bool vibranceSupported = output.UsesDirectCurve || originalVibrancePercent is not null;
+            bool vibranceChanged = vibranceSupported && lastAppliedVibrance != targetVibrance;
+
+            if (curveChanged || vibranceChanged)
+                ApplyOutputsLocked(next, targetVibrance, preset, writeCurve: curveChanged, writeVibrance: vibranceChanged);
         }
     }
 
@@ -484,7 +490,13 @@ internal sealed class AdaptiveController : IDisposable
         }
     }
 
-    private void ApplyOutputsLocked(in CurveParams curve, int targetVibrance, VisionPreset? preset = null, bool force = false)
+    private void ApplyOutputsLocked(
+        in CurveParams curve,
+        int targetVibrance,
+        VisionPreset? preset = null,
+        bool force = false,
+        bool writeCurve = true,
+        bool writeVibrance = true)
     {
         if (output is null || baselineRamp is null)
             return;
@@ -497,11 +509,14 @@ internal sealed class AdaptiveController : IDisposable
             return;
         }
 
-        var ramp = ToneCurve.BuildRamp(baselineRamp, curve);
-        output.WriteGamma(ramp, baselineRamp);
-        lastAppliedCurve = curve;
+        if (writeCurve || force)
+        {
+            var ramp = ToneCurve.BuildRamp(baselineRamp, curve);
+            output.WriteGamma(ramp, baselineRamp);
+            lastAppliedCurve = curve;
+        }
 
-        if (originalVibrancePercent is not null && lastAppliedVibrance != targetVibrance)
+        if ((writeVibrance || force) && originalVibrancePercent is not null && lastAppliedVibrance != targetVibrance)
         {
             try
             {
@@ -550,6 +565,93 @@ internal sealed class AdaptiveController : IDisposable
             RestoreInternal();
             output?.Dispose();
             output = null;
+        }
+    }
+}
+
+internal sealed class ObsSyncGate
+{
+    private const long MinIntervalMs = 250;
+    private const long DefaultBackoffMs = 3000;
+
+    internal CurveParams AppliedCurve { get; private set; } = CurveParams.Neutral;
+    internal int AppliedVibrance { get; private set; } = -1;
+    internal bool FilterActive { get; private set; }
+    internal bool NeedsRetry { get; private set; }
+    internal long LastAttemptMs { get; private set; }
+    internal long RetryAfterMs { get; private set; }
+
+    internal bool ShouldQueue(in CurveParams desiredCurve, int desiredVibrance, long nowMs, bool force)
+    {
+        if (force)
+        {
+            RetryAfterMs = 0;
+            LastAttemptMs = nowMs;
+            return true;
+        }
+
+        if (IsInBackoff(nowMs))
+            return false;
+        if (nowMs - LastAttemptMs < MinIntervalMs)
+            return false;
+
+        if (FilterActive && !NeedsRetry
+            && desiredCurve.MaxDelta(AppliedCurve) < 0.015
+            && desiredVibrance == AppliedVibrance)
+            return false;
+
+        LastAttemptMs = nowMs;
+        return true;
+    }
+
+    internal bool IsInBackoff(long nowMs) => nowMs < RetryAfterMs;
+
+    internal void MarkApplied(in CurveParams curve, int vibrance)
+    {
+        AppliedCurve = curve;
+        AppliedVibrance = vibrance;
+        FilterActive = true;
+        NeedsRetry = false;
+        RetryAfterMs = 0;
+    }
+
+    internal void MarkDisabled()
+    {
+        FilterActive = false;
+        NeedsRetry = false;
+        RetryAfterMs = 0;
+    }
+
+    internal void MarkFailed(long nowMs, long backoffMs = DefaultBackoffMs)
+    {
+        // Preserve AppliedCurve/AppliedVibrance/FilterActive as the last confirmed OBS state;
+        // mark NeedsRetry so the current desired curve is retried after backoff even on a static scene.
+        NeedsRetry = true;
+        RetryAfterMs = nowMs + backoffMs;
+    }
+}
+
+internal sealed class CaptureGenerationGate
+{
+    private readonly Lock sync = new();
+    private long currentGeneration;
+
+    internal long NextGeneration()
+    {
+        lock (sync)
+            return Interlocked.Increment(ref currentGeneration);
+    }
+
+    internal bool IsCurrent(long generation) => Volatile.Read(ref currentGeneration) == generation;
+
+    internal bool TryPublish(long generation, Action publish)
+    {
+        lock (sync)
+        {
+            if (!IsCurrent(generation))
+                return false;
+            publish();
+            return true;
         }
     }
 }

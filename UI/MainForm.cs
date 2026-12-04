@@ -42,6 +42,7 @@ internal sealed class MainForm : Form
     private bool engineOutputApplied;
 
     private readonly Lock captureLock = new();
+    private readonly CaptureGenerationGate captureGate = new();
     private Thread? captureThread;
     private CancellationTokenSource? captureCts;
     private string? captureTargetDevice;
@@ -71,10 +72,9 @@ internal sealed class MainForm : Form
     private System.Windows.Forms.Timer? obsIdleTimer;
     private CancellationTokenSource? obsCts;
     private (bool Disable, CurveParams Curve, int Vibrance)? pendingObs;
-    private bool obsSending, obsClosing, obsCleanupDone, obsSlotB, obsFilterActive;
-    private long obsRevision, lastObsPushMs;
-    private CurveParams lastObsCurve = CurveParams.Neutral;
-    private int lastObsVibrance = -1;
+    private bool obsSending, obsClosing, obsCleanupDone, obsSlotB;
+    private long obsRevision, lastObsStatsVersion = -1;
+    private readonly ObsSyncGate obsGate = new();
     private Task? obsWorkTask;
     private readonly Dictionary<(int Port, string Source), ObsSettings> touchedObsSources = [];
 
@@ -1003,24 +1003,26 @@ internal sealed class MainForm : Form
         {
             smoothTimer.Start();
             if (!preset.IsManual || settings.ActivationMode == ActivationMode.TarkovRaid)
-                StartCaptureWorker(selectedDisplay.Source);
+                StartCaptureWorker(selectedDisplay);
             else
                 StopCaptureWorker();
         }
     }
 
-    private void StartCaptureWorker(string deviceName)
+    private void StartCaptureWorker(DisplayInfo display)
     {
         lock (captureLock)
         {
+            string deviceName = display.Source;
             if (captureThread is { IsAlive: true } && string.Equals(captureTargetDevice, deviceName, StringComparison.OrdinalIgnoreCase))
                 return;
             StopCaptureWorkerLocked();
+            long gen = captureGate.NextGeneration();
             captureTargetDevice = deviceName;
             captureWarning = null;
-            captureCts = new CancellationTokenSource();
-            var token = captureCts.Token;
-            captureThread = new Thread(() => CaptureLoop(deviceName, token))
+            var cts = new CancellationTokenSource();
+            captureCts = cts;
+            captureThread = new Thread(() => CaptureLoop(display, cts, gen))
             {
                 IsBackground = true,
                 Name = "TarkovVision.DXGI",
@@ -1038,30 +1040,38 @@ internal sealed class MainForm : Form
 
     private void StopCaptureWorkerLocked()
     {
+        captureGate.NextGeneration();
+        raidSilhouettePresent = false;
+        raidInventoryOpen = false;
+        lastSilhouetteSeenMs = 0;
         if (captureCts is not null)
         {
-            captureCts.Cancel();
-            captureCts.Dispose();
+            try { captureCts.Cancel(); }
+            catch { }
+            // Disposed by CaptureLoop's finally block after the worker exits (avoids WaitHandle disposal race
+            // and keeps UI non-blocking if DXGI takes a moment to return).
             captureCts = null;
         }
-        if (captureThread is { IsAlive: true })
-            captureThread.Join(350);
         captureThread = null;
         captureTargetDevice = null;
     }
 
-    private void CaptureLoop(string deviceName, CancellationToken token)
+    private void CaptureLoop(DisplayInfo display, CancellationTokenSource cts, long gen)
     {
+        var token = cts.Token;
         DxgiCapture? capture = null;
         try
         {
-            while (!token.IsCancellationRequested)
+            while (!token.IsCancellationRequested && captureGate.IsCurrent(gen))
             {
                 // Skip GPU/PCIe DXGI capture completely when Tarkov is not focused in window/raid-gated modes
                 if (!testMode && settings.ActivationMode != ActivationMode.Always && !RaidDetector.IsTarkovForegroundWindow())
                 {
-                    raidSilhouettePresent = false;
-                    raidInventoryOpen = false;
+                    captureGate.TryPublish(gen, () =>
+                    {
+                        raidSilhouettePresent = false;
+                        raidInventoryOpen = false;
+                    });
                     if (token.WaitHandle.WaitOne(250))
                         break;
                     continue;
@@ -1074,20 +1084,23 @@ internal sealed class MainForm : Form
                 {
                     try
                     {
-                        capture = new DxgiCapture(deviceName, preferHdrFp16: selectedDisplay?.Hdr == true);
-                        captureWarning = null;
+                        capture = new DxgiCapture(display.Source, preferHdrFp16: display.Hdr);
+                        captureGate.TryPublish(gen, () => captureWarning = null);
                     }
                     catch (Exception ex)
                     {
-                        captureWarning = ex.Message;
+                        captureGate.TryPublish(gen, () => captureWarning = ex.Message);
                         if (token.WaitHandle.WaitOne(1000)) break;
                         continue;
                     }
                 }
 
+                if (token.IsCancellationRequested || !captureGate.IsCurrent(gen))
+                    break;
+
                 var preset = settings.GetActivePreset();
                 bool needSilhouette = settings.ActivationMode == ActivationMode.TarkovRaid;
-                double sdrWhiteScale = selectedDisplay?.Hdr == true ? selectedDisplay.SdrWhiteScale : 1.0;
+                double sdrWhiteScale = display.Hdr ? display.SdrWhiteScale : 1.0;
                 var outcome = capture.TryCapture(
                     settings.RoiMode,
                     preset.ShadowPercentile,
@@ -1099,55 +1112,18 @@ internal sealed class MainForm : Form
                     sdrWhiteScale,
                     settings.GetRoiMargins());
 
+                // Immediately drop stale frame / raid state if this worker was superseded during DXGI capture
+                if (token.IsCancellationRequested || !captureGate.IsCurrent(gen))
+                    break;
+
                 if (outcome == CaptureOutcome.Captured)
                 {
-                    captureWarning = null;
-                    bool freezeCurve = false;
-                    if (needSilhouette)
-                    {
-                        long nowMs = Environment.TickCount64;
-                        double threshold = raidSilhouettePresent ? RaidDetector.HoldThreshold : RaidDetector.EnterThreshold;
-                        if (raidProbe.SilhouetteScore >= threshold && !raidProbe.HasOutOfRaidBottomBar)
-                        {
-                            raidSilhouettePresent = true;
-                            raidInventoryOpen = false;
-                            lastSilhouetteSeenMs = nowMs;
-                        }
-                        else if (raidProbe.HasOutOfRaidBottomBar)
-                        {
-                            // Stash / Hideout / Traders / Flea / Main menu: always restore standard 1:1
-                            raidSilhouettePresent = false;
-                            raidInventoryOpen = false;
-                        }
-                        else if (raidSilhouettePresent && raidProbe.IsInRaidInventoryMenu)
-                        {
-                            // In-raid Tab menu (Inventory / Health / Tasks / Map / Loot):
-                            // keep raid active and freeze the current curve (no reset, no dark-menu brightening)
-                            raidInventoryOpen = true;
-                            lastSilhouetteSeenMs = nowMs;
-                            freezeCurve = true;
-                        }
-                        else if (nowMs - lastSilhouetteSeenMs > 450)
-                        {
-                            raidSilhouettePresent = false;
-                            raidInventoryOpen = false;
-                        }
-                        else if (raidInventoryOpen)
-                        {
-                            freezeCurve = true;
-                        }
-                    }
-
-                    if (!freezeCurve)
-                    {
-                        controller.PushStats(stats, preset);
-                        var obsPreset = GetObsSettings().EffectiveCurve.ToPreset(preset);
-                        obsSmoother.UpdateTarget(stats, obsPreset);
-                    }
+                    if (!captureGate.TryPublish(gen, () => PublishCapturedFrame(stats, preset, needSilhouette, raidProbe)))
+                        break;
                 }
                 else if (outcome == CaptureOutcome.AccessLost)
                 {
-                    captureWarning = error;
+                    captureGate.TryPublish(gen, () => captureWarning = error);
                     capture.Dispose();
                     capture = null;
                     if (token.WaitHandle.WaitOne(450)) break;
@@ -1155,7 +1131,7 @@ internal sealed class MainForm : Form
                 }
                 else if (outcome == CaptureOutcome.Failed)
                 {
-                    captureWarning = error;
+                    captureGate.TryPublish(gen, () => captureWarning = error);
                     capture.Dispose();
                     capture = null;
                     if (token.WaitHandle.WaitOne(900)) break;
@@ -1169,7 +1145,48 @@ internal sealed class MainForm : Form
         finally
         {
             capture?.Dispose();
+            cts.Dispose();
         }
+    }
+
+    private void PublishCapturedFrame(in FrameStats stats, VisionPreset preset, bool needSilhouette, in RaidProbeResult raidProbe)
+    {
+        captureWarning = null;
+        bool freezeCurve = false;
+        if (needSilhouette)
+        {
+            long nowMs = Environment.TickCount64;
+            double threshold = raidSilhouettePresent ? RaidDetector.HoldThreshold : RaidDetector.EnterThreshold;
+            if (raidProbe.SilhouetteScore >= threshold && !raidProbe.HasOutOfRaidBottomBar)
+            {
+                raidSilhouettePresent = true;
+                raidInventoryOpen = false;
+                lastSilhouetteSeenMs = nowMs;
+            }
+            else if (raidProbe.HasOutOfRaidBottomBar)
+            {
+                raidSilhouettePresent = false;
+                raidInventoryOpen = false;
+            }
+            else if (raidSilhouettePresent && raidProbe.IsInRaidInventoryMenu)
+            {
+                raidInventoryOpen = true;
+                lastSilhouetteSeenMs = nowMs;
+                freezeCurve = true;
+            }
+            else if (nowMs - lastSilhouetteSeenMs > 450)
+            {
+                raidSilhouettePresent = false;
+                raidInventoryOpen = false;
+            }
+            else if (raidInventoryOpen)
+            {
+                freezeCurve = true;
+            }
+        }
+
+        if (!freezeCurve)
+            controller.PushStats(stats, preset);
     }
 
     private void EvaluateActivationGate(bool force)
@@ -1234,11 +1251,14 @@ internal sealed class MainForm : Form
                     if (obs.Enabled && !string.IsNullOrWhiteSpace(obs.Source))
                     {
                         var obsPreset = obs.EffectiveCurve.ToPreset(preset);
-                        var stats = controller.Snapshot().Stats;
-                        if (obsPreset.IsManual)
-                            obsSmoother.UpdateTarget(stats, obsPreset);
+                        var snap = controller.Snapshot();
+                        if (obsPreset.IsManual || snap.StatsVersion != lastObsStatsVersion)
+                        {
+                            lastObsStatsVersion = snap.StatsVersion;
+                            obsSmoother.UpdateTarget(snap.Stats, obsPreset);
+                        }
                         var obsCurve = obsSmoother.Step(dt, obsPreset);
-                        int obsVib = AdaptiveSmoother.ComputeEffectiveVibrance(stats, obsPreset);
+                        int obsVib = AdaptiveSmoother.ComputeEffectiveVibrance(snap.Stats, obsPreset);
                         MaybeQueueObsUpdate(obsCurve, obsVib, force: false);
                     }
                 }
@@ -1262,12 +1282,12 @@ internal sealed class MainForm : Form
 
     private void RefreshLiveTelemetry()
     {
-        var (enabled, _, stats, current, _, _) = controller.Snapshot();
+        var (enabled, _, stats, current, _, _, statsVersion) = controller.Snapshot();
         var preset = settings.GetActivePreset();
         var cap = new CurveParams(preset.MaxShadowLift / 100.0, preset.MaxGamma / 100.0,
             preset.MaxHighlightRolloff / 100.0, preset.Contrast / 100.0);
 
-        curveGraph.UpdateState(current, cap, stats, enabled);
+        curveGraph.UpdateState(current, cap, stats, enabled, statsVersion);
 
         if (stats.SampleCount > 0)
         {
@@ -1308,7 +1328,7 @@ internal sealed class MainForm : Form
             }
             else if (!testMode)
             {
-                StartCaptureWorker(selectedDisplay.Source);
+                StartCaptureWorker(selectedDisplay);
             }
         }
         SaveSettingsSafe();
@@ -1941,18 +1961,9 @@ internal sealed class MainForm : Form
         if (!obs.Enabled || string.IsNullOrWhiteSpace(obs.Source))
             return;
 
-        long now = Environment.TickCount64;
-        if (!force && obsFilterActive)
-        {
-            if (now - lastObsPushMs < 250)
-                return;
-            if (curve.MaxDelta(lastObsCurve) < 0.015 && vibrance == lastObsVibrance)
-                return;
-        }
+        if (!obsGate.ShouldQueue(curve, vibrance, Environment.TickCount64, force))
+            return;
 
-        lastObsPushMs = now;
-        lastObsCurve = curve;
-        lastObsVibrance = vibrance;
         obsIdleTimer?.Stop();
         pendingObs = (Disable: false, Curve: curve, Vibrance: vibrance);
         if (!obsSending)
@@ -1964,7 +1975,7 @@ internal sealed class MainForm : Form
         if (obsClosing || testMode)
             return;
         var obs = GetObsSettings();
-        if (string.IsNullOrWhiteSpace(obs.Source) || (!obsFilterActive && touchedObsSources.Count == 0))
+        if (string.IsNullOrWhiteSpace(obs.Source) || (!obsGate.FilterActive && touchedObsSources.Count == 0))
             return;
 
         obsIdleTimer?.Stop();
@@ -1988,6 +1999,11 @@ internal sealed class MainForm : Form
             while (!IsDisposed && pendingObs is { } job)
             {
                 pendingObs = null;
+                // The smoothing tick will requeue the latest live state after the backoff.
+                // An explicit disable can still run while sending is paused.
+                if (!job.Disable && obsGate.IsInBackoff(Environment.TickCount64))
+                    continue;
+
                 var obs = GetObsSettings();
                 if (string.IsNullOrWhiteSpace(obs.Source))
                     continue;
@@ -2004,20 +2020,23 @@ internal sealed class MainForm : Form
                     {
                         obsConnection ??= await ObsConnection.ConnectAsync(obs, timeout.Token);
                         await obsConnection.DisableAsync(obs.Source, timeout.Token);
-                        obsFilterActive = false;
+                        if (rev == obsRevision)
+                            obsGate.MarkDisabled();
                     }
                     else
                     {
+                        // Connect to OBS BEFORE generating/writing a 512x512 PNG LUT so an offline OBS causes zero disk/CPU waste.
+                        bool reused = obsConnection is not null;
+                        obsConnection ??= await ObsConnection.ConnectAsync(obs, timeout.Token);
+
                         bool slotB = obsSlotB;
                         string lutPath = await Task.Run(
                             () => Lut3DGenerator.WriteNextLutPng(job.Curve, job.Vibrance, ref slotB),
                             timeout.Token);
                         obsSlotB = slotB;
 
-                        bool reused = obsConnection is not null;
                         try
                         {
-                            obsConnection ??= await ObsConnection.ConnectAsync(obs, timeout.Token);
                             await obsConnection.ApplyLutAsync(obs.Source, lutPath, timeout.Token);
                         }
                         catch (System.Net.WebSockets.WebSocketException) when (reused && !timeout.Token.IsCancellationRequested)
@@ -2027,15 +2046,21 @@ internal sealed class MainForm : Form
                             await obsConnection.ApplyLutAsync(obs.Source, lutPath, timeout.Token);
                         }
 
-                        obsFilterActive = true;
+                        // Record applied curve/vibrance ONLY after OBS confirms ApplyLutAsync succeeded.
+                        if (rev == obsRevision)
+                            obsGate.MarkApplied(job.Curve, job.Vibrance);
                         touchedObsSources[(obs.Port, obs.Source)] = obs;
                     }
                 }
                 catch (Exception ex)
                 {
                     CloseObsConnection();
-                    if (!IsDisposed && rev == obsRevision)
-                        obsPanel?.SetStatus(ObsErrors.Message(ex), error: true);
+                    if (rev == obsRevision)
+                    {
+                        obsGate.MarkFailed(Environment.TickCount64);
+                        if (!IsDisposed)
+                            obsPanel?.SetStatus(ObsErrors.Message(ex), error: true);
+                    }
                 }
                 finally
                 {
@@ -2076,7 +2101,7 @@ internal sealed class MainForm : Form
             obsSlotB = slotB;
             await conn.ApplyLutAsync(draft.Source, lutPath, timeout.Token);
             touchedObsSources[(draft.Port, draft.Source)] = draft;
-            obsFilterActive = true;
+            obsGate.MarkApplied(obsCurve, vibrance);
             await Task.Delay(60, timeout.Token);
         }
 

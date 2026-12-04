@@ -104,7 +104,7 @@ internal static class Program
             }
         }
 
-        if (args.Length >= 2 && args[0] is "--self-test" or "--probe" or "--dxgi-check" or "--roundtrip" or "--ui-check" or "--tray-check" or "--bench-refs" or "--raid-check")
+        if (args.Length >= 2 && args[0] is "--self-test" or "--probe" or "--dxgi-check" or "--dxgi-bench" or "--roundtrip" or "--ui-check" or "--tray-check" or "--bench-refs" or "--raid-check")
         {
             try
             {
@@ -113,6 +113,7 @@ internal static class Program
                     "--self-test" => SelfTests.RunAll(),
                     "--probe" => ProbeDisplays(),
                     "--dxgi-check" => ProbeDxgi(),
+                    "--dxgi-bench" => BenchDxgi(),
                     "--roundtrip" => VerifyHardwareRoundtrip(),
                     "--ui-check" => CheckUi(args[1] + ".png"),
                     "--tray-check" => CheckTray(),
@@ -195,6 +196,14 @@ internal static class Program
             lines.Add($"{d} | {mode} | DVC={dvc}");
         }
         return string.Join(Environment.NewLine, lines);
+    }
+
+    private static string BenchDxgi()
+    {
+        var list = Displays.List();
+        var target = list.FirstOrDefault(d => d.Hdr) ?? list.FirstOrDefault()
+            ?? throw new InvalidOperationException("No displays found.");
+        return DxgiCapture.RunBenchmark(target, targetFrames: 32);
     }
 
     private static string ProbeDxgi()

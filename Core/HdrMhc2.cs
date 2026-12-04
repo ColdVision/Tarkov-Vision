@@ -394,9 +394,8 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
     private readonly bool[] associated = new bool[BankCount];
     private readonly string? previousDefaultProfile;
     private readonly Lock switchSync = new();
+    private readonly HdrBankRebakeScheduler rebakeScheduler;
 
-    private CancellationTokenSource? rebakeCts;
-    private string? bakedKey;
     private VisionPreset activePreset = AppSettings.DefaultPresets()[0];
     private int currentIndex = -1;
     private bool applied;
@@ -431,7 +430,12 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
         previousDefaultProfile = QueryCurrentDefaultProfile();
         EnsureAllAssociated();
         // Ensure bank matches the current preset (fast in-place overwrite, no admin needed)
-        BakeBankInPlace(activePreset, nudgeActive: false);
+        BakeBankFiles(activePreset, isSuperseded: () => disposed);
+        rebakeScheduler = new HdrBankRebakeScheduler(
+            PresetBakeKey(activePreset, display.Hdr, display.SdrWhiteNits),
+            RebakeDebounceMs,
+            (_, preset, isSuperseded) => BakeBankFiles(preset, isSuperseded),
+            NudgeActiveProfile);
     }
 
     public bool UsesDirectCurve => true;
@@ -676,9 +680,9 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
 
     public void RestoreOriginal()
     {
-        if (disposed) return;
         lock (switchSync)
         {
+            if (disposed) return;
             try
             {
                 if (!string.IsNullOrWhiteSpace(previousDefaultProfile)
@@ -736,16 +740,13 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
 
     public void Dispose()
     {
-        if (disposed) return;
-        try
+        lock (switchSync)
         {
-            rebakeCts?.Cancel();
-            rebakeCts?.Dispose();
-            rebakeCts = null;
+            if (disposed) return;
+            rebakeScheduler.Dispose();
+            RestoreOriginal();
+            disposed = true;
         }
-        catch { }
-        RestoreOriginal();
-        disposed = true;
     }
 
     private void SwitchToIndexLocked(int index)
@@ -809,41 +810,20 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
 
     private void ScheduleRebakeIfNeeded(VisionPreset preset)
     {
+        if (disposed) return;
         string key = PresetBakeKey(preset, display.Hdr, display.SdrWhiteNits);
-        if (string.Equals(key, bakedKey, StringComparison.Ordinal))
-            return;
-
-        rebakeCts?.Cancel();
-        rebakeCts?.Dispose();
-        var cts = new CancellationTokenSource();
-        rebakeCts = cts;
-        var token = cts.Token;
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(RebakeDebounceMs, token);
-                if (token.IsCancellationRequested || disposed)
-                    return;
-                BakeBankInPlace(preset, nudgeActive: true);
-            }
-            catch (OperationCanceledException) { }
-            catch { }
-        }, token);
+        rebakeScheduler.Request(key, preset);
     }
 
-    private void BakeBankInPlace(VisionPreset preset, bool nudgeActive)
+    private bool BakeBankFiles(VisionPreset preset, Func<bool> isSuperseded)
     {
-        string key = PresetBakeKey(preset, display.Hdr, display.SdrWhiteNits);
-        if (string.Equals(key, bakedKey, StringComparison.Ordinal))
-            return;
-
         // Overwrite existing files in place via FileMode.Create (no File.Move/new-file creation needed,
         // so standard non-admin users with Modify ACL on the .icm files can update them freely).
+        // Runs sequentially on a single worker without holding any UI state lock.
         for (int i = 0; i < BankCount; i++)
         {
-            if (disposed) return;
+            if (disposed || isSuperseded())
+                return false;
             var (curve, vib) = BuildBankStep(preset, i);
             byte[] icc = Mhc2ProfileBuilder.BuildIccProfile(
                 curve, vib, display.Hdr, display.SdrWhiteNits,
@@ -852,23 +832,22 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
             using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
             fs.Write(icc, 0, icc.Length);
         }
+        return !disposed && !isSuperseded();
+    }
 
-        bakedKey = key;
-
-        if (nudgeActive)
+    private void NudgeActiveProfile()
+    {
+        lock (switchSync)
         {
-            lock (switchSync)
+            if (!disposed && applied && currentIndex >= 0 && currentIndex < BankCount)
             {
-                if (!disposed && applied && currentIndex >= 0 && currentIndex < BankCount)
+                int other = currentIndex == 0 ? 1 : currentIndex - 1;
+                try
                 {
-                    int other = currentIndex == 0 ? 1 : currentIndex - 1;
-                    try
-                    {
-                        SwitchToIndexLocked(other);
-                        SwitchToIndexLocked(currentIndex);
-                    }
-                    catch { }
+                    SwitchToIndexLocked(other);
+                    SwitchToIndexLocked(currentIndex);
                 }
+                catch { }
             }
         }
     }
@@ -1033,4 +1012,175 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
 
     [DllImport("kernel32.dll")]
     private static extern nint LocalFree(nint hMem);
+}
+
+internal sealed class HdrBankRebakeScheduler : IDisposable
+{
+    private readonly Lock stateLock = new();
+    private readonly int debounceMs;
+    private readonly Func<string, VisionPreset, Func<bool>, bool> bakeAction;
+    private readonly Action? onCommitted;
+
+    private string? committedKey;
+    private string? desiredKey;
+    private VisionPreset? desiredPreset;
+    private CancellationTokenSource? debounceCts;
+    private bool workerRunning;
+    private bool disposed;
+
+    internal string? CommittedKey { get { lock (stateLock) return committedKey; } }
+    internal bool IsIdle { get { lock (stateLock) return !workerRunning && debounceCts is null; } }
+
+    internal HdrBankRebakeScheduler(
+        string initialCommittedKey,
+        int debounceMs,
+        Func<string, VisionPreset, Func<bool>, bool> bakeAction,
+        Action? onCommitted = null)
+    {
+        committedKey = initialCommittedKey;
+        desiredKey = initialCommittedKey;
+        this.debounceMs = debounceMs;
+        this.bakeAction = bakeAction;
+        this.onCommitted = onCommitted;
+    }
+
+    internal void Request(string key, VisionPreset preset)
+    {
+        lock (stateLock)
+        {
+            if (disposed) return;
+            bool sameAsDesired = string.Equals(desiredKey, key, StringComparison.Ordinal);
+            desiredKey = key;
+            desiredPreset = preset;
+
+            // Returning to the already-committed bank before any write starts (e.g. A -> B -> A):
+            // cancel the pending debounce for B and leave A intact with 0 disk writes.
+            if (!workerRunning && string.Equals(committedKey, key, StringComparison.Ordinal))
+            {
+                CancelDebounceLocked();
+                return;
+            }
+
+            // Duplicate request for the exact same desired state already pending or baking:
+            // do not restart debounce or schedule extra bakes.
+            if (sameAsDesired && (debounceCts is not null || workerRunning))
+                return;
+
+            // A single writer is already running: it checks desiredKey between files and loops
+            // until committedKey == desiredKey without blocking this caller on disk I/O.
+            if (workerRunning)
+            {
+                CancelDebounceLocked();
+                return;
+            }
+
+            CancelDebounceLocked();
+            var cts = new CancellationTokenSource();
+            debounceCts = cts;
+            var token = cts.Token;
+            _ = Task.Run(() => DebounceAndRunAsync(cts, token));
+        }
+    }
+
+    private void CancelDebounceLocked()
+    {
+        if (debounceCts is null) return;
+        try { debounceCts.Cancel(); }
+        catch { }
+        debounceCts = null;
+    }
+
+    private bool IsSuperseded(string workKey)
+    {
+        lock (stateLock)
+            return disposed || !string.Equals(desiredKey, workKey, StringComparison.Ordinal);
+    }
+
+    private async Task DebounceAndRunAsync(CancellationTokenSource cts, CancellationToken token)
+    {
+        try
+        {
+            if (debounceMs > 0)
+                await Task.Delay(debounceMs, token);
+        }
+        catch (OperationCanceledException)
+        {
+            cts.Dispose();
+            return;
+        }
+
+        lock (stateLock)
+        {
+            if (ReferenceEquals(debounceCts, cts))
+                debounceCts = null;
+            cts.Dispose();
+
+            if (disposed || token.IsCancellationRequested || workerRunning)
+                return;
+            if (desiredKey is null || desiredPreset is null || string.Equals(committedKey, desiredKey, StringComparison.Ordinal))
+                return;
+            workerRunning = true;
+        }
+
+        try
+        {
+            while (true)
+            {
+                string workKey;
+                VisionPreset workPreset;
+                lock (stateLock)
+                {
+                    if (disposed || desiredKey is null || desiredPreset is null
+                        || string.Equals(committedKey, desiredKey, StringComparison.Ordinal))
+                    {
+                        workerRunning = false;
+                        return;
+                    }
+                    workKey = desiredKey;
+                    workPreset = desiredPreset;
+                    // Disk is about to be modified: mark committedKey dirty so returning to A
+                    // while B is mid-write forces A to be cleanly re-baked afterward.
+                    committedKey = null;
+                }
+
+                bool completed = bakeAction(workKey, workPreset, () => IsSuperseded(workKey));
+                bool notify = false;
+
+                lock (stateLock)
+                {
+                    if (completed && !disposed && string.Equals(desiredKey, workKey, StringComparison.Ordinal))
+                    {
+                        committedKey = workKey;
+                        workerRunning = false;
+                        notify = true;
+                    }
+                    else if (disposed)
+                    {
+                        workerRunning = false;
+                        return;
+                    }
+                }
+
+                if (notify)
+                {
+                    onCommitted?.Invoke();
+                    return;
+                }
+            }
+        }
+        catch
+        {
+            lock (stateLock) { workerRunning = false; }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (stateLock)
+        {
+            if (disposed) return;
+            disposed = true;
+            CancelDebounceLocked();
+        }
+    }
 }
