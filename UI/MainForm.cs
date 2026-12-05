@@ -60,7 +60,7 @@ internal sealed class MainForm : Form
     private VisionToggleSwitch daylightToggle = null!;
     private VisionButton langBtn = null!;
     private GitHubButton githubBtn = null!;
-    private readonly ToolTip uiTips = new();
+    private readonly ToolTip uiTips = new() { InitialDelay = 450, ReshowDelay = 200, AutoPopDelay = 9000 };
     private ModeBadgePill modeBadge = null!;
     private Panel liveView = null!;
     private RoiPanel? roiPanel;
@@ -236,7 +236,11 @@ internal sealed class MainForm : Form
         languageUpdates.Add(() => linearBtn.Text = Language.Text("Сброс", "Reset"));
         langBtn = new VisionButton { Dock = DockStyle.Fill, Margin = new Padding(3, 6, 3, 6), Name = "LanguageSwitch" };
         githubBtn = new GitHubButton { Dock = DockStyle.Fill, Margin = new Padding(3, 6, 0, 6) };
-        uiTips.SetToolTip(githubBtn, "GitHub · ColdVision/Tarkov-Vision");
+        AddHelp("В «Адаптации» настраивай монитор, в «Зонах» — область анализа, в OBS — картинку для зрителей.",
+            "Use Live to tune the monitor, Zones to choose the analysis area, and OBS to tune viewer output.", tabBar);
+        AddHelp("Отключает адаптацию и сбрасывает цветокоррекцию монитора.", "Turns off adaptation and resets monitor color correction.", linearBtn);
+        AddHelp("Переключает язык интерфейса и подсказок.", "Switches the language of the interface and tooltips.", langBtn);
+        AddHelp("Открывает страницу проекта на GitHub в браузере.", "Opens the project on GitHub in your browser.", githubBtn);
 
         linearBtn.Click += (_, _) => ResetLinearGamma();
         langBtn.Click += (_, _) => ToggleLanguage();
@@ -298,6 +302,8 @@ internal sealed class MainForm : Form
         refreshMonitorsBtn = new VisionButton { Height = 32, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0, 2, 0, 2) };
         languageUpdates.Add(() => refreshMonitorsBtn.Text = Language.Text("Обновить", "Refresh"));
         refreshMonitorsBtn.Click += (_, _) => LoadDisplays(initial: false);
+        AddHelp("Выбирает монитор для захвата и коррекции изображения.", "Selects the monitor to capture and adjust.", monitorCombo);
+        AddHelp("Обновляет список мониторов и проверяет их текущий режим SDR или HDR.", "Refreshes the monitor list and checks each display's current SDR or HDR mode.", refreshMonitorsBtn);
 
         monitorRow.Controls.Add(monitorLbl, 0, 0);
         monitorRow.Controls.Add(monitorCombo, 1, 0);
@@ -326,6 +332,7 @@ internal sealed class MainForm : Form
         };
         languageUpdates.Add(() => hdrSetupBtn.Text = Language.Text("Настроить HDR (1 раз)", "Setup HDR (1-time)"));
         hdrSetupBtn.Click += (_, _) => RunOneTimeHdrSetup();
+        AddHelp("Создаёт цветовые профили для адаптации в HDR. Потребуется подтверждение Windows.", "Creates HDR adaptation profiles. Windows will ask for permission.", hdrSetupBtn);
         diagnosticLabel = new Label
         {
             Dock = DockStyle.Fill,
@@ -376,6 +383,7 @@ internal sealed class MainForm : Form
 
         autoToggleBtn = new VisionButton(primary: true) { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 10, 2), Name = "AutoToggle" };
         autoToggleBtn.Click += (_, _) => ToggleAutoEnabled();
+        AddHelp("Включает адаптацию в выбранном режиме или возвращает исходные цвета.", "Enables adaptation in the selected mode or restores the original colors.", autoToggleBtn);
 
         daylightToggle = new VisionToggleSwitch
         {
@@ -387,9 +395,8 @@ internal sealed class MainForm : Form
         languageUpdates.Add(() =>
         {
             daylightToggle.Text = Language.Text("Включать днём", "Daytime");
-            uiTips.SetToolTip(daylightToggle, Language.Text(
-                "Если выключено — на светлых дневных сценах яркость остаётся 1:1, а в тёмных помещениях и ночью адаптация включается автоматически.",
-                "When off, bright daylight scenes stay 1:1 while dark interiors and night raids adapt automatically."));
+            Theme.SetHelp(uiTips, "Включает коррекцию и на ярких сценах. Если выключить, светлые сцены сохранят исходную яркость.",
+                "Allows correction in bright scenes too. When off, bright scenes keep their original brightness.", daylightToggle);
         });
         daylightToggle.CheckedChanged += (_, _) =>
         {
@@ -429,6 +436,15 @@ internal sealed class MainForm : Form
             var btn = new VisionButton { Dock = DockStyle.Fill, Margin = new Padding(2, 0, 2, 0), Padding = new Padding(2, 0, 2, 0), Font = new Font("Segoe UI", 8.8F) };
             string pid = preset.Id;
             btn.Click += (_, _) => SelectPreset(pid);
+            var (ru, en) = pid switch
+            {
+                "balanced" => ("Автоматически подстраивает картинку для обычных рейдов.", "Adapts the picture automatically for typical raids."),
+                "night" => ("Сильнее осветляет тёмные участки в ночных рейдах.", "Lifts dark areas more strongly in night raids."),
+                "subtle" => ("Мягко корректирует картинку с более низкими пределами усиления.", "Applies gentler correction with lower adjustment limits."),
+                "manual" => ("Применяет настройки ползунков без адаптации к яркости сцены.", "Applies your slider settings without adapting to scene brightness."),
+                _ => ("Выбирает сохранённый набор параметров.", "Selects a saved set of adjustments.")
+            };
+            AddHelp(ru, en, btn);
             presetButtons.Add((pid, btn));
             presetRow.Controls.Add(btn);
         }
@@ -477,38 +493,46 @@ internal sealed class MainForm : Form
             settings.GetActivePreset().IsManual
                 ? Language.Text("Подъём теней", "Shadow Lift")
                 : Language.Text("Макс. подъём теней", "Max Shadow Lift"),
-            0, 100, v => $"{v}%");
+            0, 100, v => $"{v}%", "Выше значение — светлее тёмные участки. В авторежиме задаёт предел подъёма.",
+            "Higher values brighten dark areas. In auto mode, this sets the maximum lift.");
 
         (lblGammaTitle, slGamma) = AddSliderRow(sliders, 2, () =>
             settings.GetActivePreset().IsManual
                 ? Language.Text("Гамма", "Gamma")
                 : Language.Text("Макс. гамма", "Max Gamma"),
-            100, 180, v => $"{v / 100.0:0.00}");
+            100, 180, v => $"{v / 100.0:0.00}", "Осветляет средние тона. В авторежиме задаёт предел. 1,00 оставляет гамму без изменений.",
+            "Brightens midtones. In auto mode, this sets the maximum. 1.00 leaves gamma unchanged.");
 
         (_, slRolloff) = AddSliderRow(sliders, 3, () =>
             settings.GetActivePreset().IsManual
                 ? Language.Text("Ограничение светов", "Highlight Roll-off")
                 : Language.Text("Макс. срез светов", "Max Highlight Roll-off"),
-            0, 100, v => $"{v}%");
+            0, 100, v => $"{v}%", "Выше значение — сильнее приглушаются яркие участки, например небо и фонари.",
+            "Higher values soften bright areas such as sky and flashlights.");
 
         (_, slContrast) = AddSliderRow(sliders, 4, () => Language.Text("Контраст теней", "Shadow Contrast"),
-            0, 50, v => $"{v}%");
+            0, 50, v => $"{v}%", "Усиливает различие между тёмными оттенками. Слишком высокое значение может скрыть детали.",
+            "Increases separation between dark tones. High values can hide detail.");
 
         (lblVibranceTitle, slVibrance) = AddSliderRow(sliders, 5, () => Language.Text("Насыщенность (DVC)", "Digital Vibrance"),
-            0, 100, v => $"{v}%");
+            0, 100, v => $"{v}%", "Меняет насыщенность цветов монитора. Около 50% соответствует нейтральному уровню.",
+            "Adjusts monitor color saturation. Around 50% is neutral.");
 
         var secAuto = MakeSectionLabel(() => Language.Text("Динамика авто-адаптации", "Auto Adaptation Dynamics"), topPad: 4);
         sliders.Controls.Add(secAuto, 0, 6);
         sliders.SetColumnSpan(secAuto, 3);
 
         (lblTargetShadowTitle, slTargetShadow) = AddSliderRow(sliders, 7, () => Language.Text("Целевые тени (P20)", "Target Shadows (P20)"),
-            8, 28, v => $"{v}%");
+            8, 28, v => $"{v}%", "Выше цель — активнее программа осветляет тёмные сцены по уровню яркости P20.",
+            "A higher target lifts dark scenes more aggressively based on their P20 brightness.");
 
         (lblReleaseTitle, slReleaseMs) = AddSliderRow(sliders, 8, () => Language.Text("Плавность подъёма", "Shadow Release EMA"),
-            200, 3000, v => $"{v / 1000.0:0.0}s");
+            200, 3000, v => $"{v / 1000.0:0.0}s", "Больше секунд — тени осветляются медленнее при переходе из света в темноту.",
+            "More seconds make shadows brighten more slowly when you move from light into darkness.");
 
         (_, slCaptureHz) = AddSliderRow(sliders, 9, () => Language.Text("Частота анализа", "Analysis Rate"),
-            2, 8, v => $"{v} Hz");
+            2, 8, v => $"{v} Hz", "Сколько кадров в секунду анализировать. Выше частота — быстрее реакция и больше нагрузка.",
+            "Frames analyzed per second. Higher values respond sooner and use more resources.");
 
         rightLayout.Controls.Add(sliders, 0, 2);
 
@@ -529,6 +553,8 @@ internal sealed class MainForm : Form
         hkLbl.Padding = new Padding(6, 0, 0, 2);
 
         activationCombo = new VisionComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0, 2, 6, 2), Name = "ActivationCombo" };
+        AddHelp("Где применять коррекцию — всегда, в активном окне Tarkov или только в рейде.",
+            "Choose whether correction runs always, in the focused Tarkov window, or only in a raid.", activationCombo);
         activationCombo.DrawMode = DrawMode.OwnerDrawFixed;
         activationCombo.ItemHeight = 26;
         activationCombo.BackColor = Theme.Field;
@@ -553,7 +579,9 @@ internal sealed class MainForm : Form
 
         hotkeyBtn = new VisionButton { Height = 32, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0, 2, 4, 2), Name = "HotkeyButton" };
         clearHotkeyBtn = new VisionButton { Height = 32, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(2, 2, 0, 2), Name = "ClearHotkey", Text = "✕" };
-        uiTips.SetToolTip(clearHotkeyBtn, Language.Text("Снять горячую клавишу", "Clear hotkey"));
+        AddHelp("Нажми кнопку, затем нужные клавиши для включения и выключения адаптации.",
+            "Click, then press the shortcut you want to use to toggle adaptation.", hotkeyBtn);
+        AddHelp("Удаляет назначенную горячую клавишу адаптации.", "Removes the adaptation shortcut.", clearHotkeyBtn);
         hotkeyBtn.Click += (_, _) => { if (capturingHotkey) EndHotkeyCapture(); else BeginHotkeyCapture(); };
         hotkeyBtn.Leave += (_, _) => EndHotkeyCapture();
         clearHotkeyBtn.Click += (_, _) =>
@@ -579,6 +607,8 @@ internal sealed class MainForm : Form
         resetPresetBtn = new VisionButton { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 6, 3) };
         saveBtn = new VisionButton { Dock = DockStyle.Fill, Margin = new Padding(6, 3, 0, 3) };
         saveBtn.SetActive(true);
+        AddHelp("Возвращает параметры выбранного пресета к значениям по умолчанию.", "Restores the selected preset's default values.", resetPresetBtn);
+        AddHelp("Сохраняет текущий пресет и настройки программы.", "Saves the current preset and app settings.", saveBtn);
         languageUpdates.Add(() =>
         {
             resetPresetBtn.Text = Language.Text("Сбросить пресет", "Reset Preset");
@@ -629,6 +659,7 @@ internal sealed class MainForm : Form
             Anchor = AnchorStyles.Right
         };
         Theme.DarkControl(startupCheck);
+        AddHelp("Запускает эту версию в трее при входе в Windows.", "Starts this version in the tray when you sign in to Windows.", startupCheck);
         startupCheck.Checked = SafeIsStartupEnabled();
         startupCheck.CheckedChanged += (_, _) =>
         {
@@ -697,6 +728,7 @@ internal sealed class MainForm : Form
         if (tab == AppTab.Zones && roiPanel is null && liveView.Parent is { } hostRoi)
         {
             roiPanel = new RoiPanel(
+                uiTips,
                 settings.GetRoiMargins(),
                 margins => settings.SetRoiMargins(margins),
                 margins =>
@@ -711,6 +743,7 @@ internal sealed class MainForm : Form
         if (tab == AppTab.Obs && obsPanel is null && liveView.Parent is { } hostObs)
         {
             obsPanel = new ObsPanel(
+                uiTips,
                 GetObsSettings(),
                 SaveObsSettings,
                 UpdateObsCurveLive,
@@ -1215,7 +1248,7 @@ internal sealed class MainForm : Form
     private void OnSmoothTick(object? sender, EventArgs e)
     {
         long now = Environment.TickCount64;
-        double dt = Math.Clamp((now - lastTickMs) / 1000.0, 0.005, 0.25);
+        double dt = Math.Clamp((now - lastTickMs) / 1000.0, 0.005, 0.05);
         lastTickMs = now;
 
         var preset = settings.GetActivePreset();
@@ -1238,7 +1271,7 @@ internal sealed class MainForm : Form
                 {
                     if (!engineOutputApplied)
                     {
-                        controller.SetEnabled(true, preset, fastResume: true);
+                        controller.SetEnabled(true, preset);
                         engineOutputApplied = true;
                         PushObsCurrent(force: true);
                     }
@@ -2227,8 +2260,12 @@ internal sealed class MainForm : Form
         return value;
     }
 
+    private void AddHelp(string ru, string en, params Control[] controls) =>
+        languageUpdates.Add(() => Theme.SetHelp(uiTips, ru, en, controls));
+
     private (Label Title, VisionSlider Slider) AddSliderRow(
-        TableLayoutPanel parent, int row, Func<string> getTitle, int min, int max, Func<int, string> format)
+        TableLayoutPanel parent, int row, Func<string> getTitle, int min, int max, Func<int, string> format,
+        string helpRu, string helpEn)
     {
         var title = MakeRowLabel();
         languageUpdates.Add(() => title.Text = getTitle());
@@ -2256,6 +2293,7 @@ internal sealed class MainForm : Form
             badge.Text = format(slider.Value);
             OnSliderEdited();
         };
+        AddHelp(helpRu, helpEn, title, slider, badge);
 
         parent.Controls.Add(title, 0, row);
         parent.Controls.Add(slider, 1, row);
@@ -2372,14 +2410,34 @@ internal sealed class MainForm : Form
             throw new InvalidOperationException("Hotkey capture failed for Ctrl+Shift+F9.");
 
         bool wasEn = Language.IsEnglish;
+        var tooltipControls = new List<Control>();
+        CollectTooltipControls(this, tooltipControls);
+        var originalTips = tooltipControls.Select(uiTips.GetToolTip).ToArray();
+        int missingTip = Array.FindIndex(originalTips, string.IsNullOrWhiteSpace);
+        if (tooltipControls.Count == 0 || missingTip >= 0)
+            throw new InvalidOperationException(missingTip < 0 ? "No tooltip targets found."
+                : $"Missing tooltip for {tooltipControls[missingTip].GetType().Name} '{tooltipControls[missingTip].Text}'.");
         langBtn.PerformClick();
         if (Language.IsEnglish == wasEn)
             throw new InvalidOperationException("Language toggle did not switch.");
+        if (tooltipControls.Where((control, index) => uiTips.GetToolTip(control) == originalTips[index]).Any())
+            throw new InvalidOperationException("Some tooltips did not change language.");
         langBtn.PerformClick();
         if (Language.IsEnglish != wasEn)
             throw new InvalidOperationException("Language toggle did not restore.");
 
-        return $"OK: UI + CurveGraph + OBS Graphics/Copy + ActivationMode + HotkeyCapture + LanguageToggle. Monitors: {monitorCombo.Items.Count}.";
+        return $"OK: UI + CurveGraph + OBS Graphics/Copy + ActivationMode + HotkeyCapture + LanguageToggle. Monitors: {monitorCombo.Items.Count}. Localized tooltips: {tooltipControls.Count}.";
+    }
+
+    private static void CollectTooltipControls(Control parent, List<Control> targets)
+    {
+        foreach (Control child in parent.Controls)
+        {
+            if (child is VisionButton or GitHubButton or TrackBar or ComboBox or CheckBox or TextBox
+                or VisionToggleSwitch or SegmentedTabBar or RoiEditorControl)
+                targets.Add(child);
+            CollectTooltipControls(child, targets);
+        }
     }
 
     internal string CheckTrayStartup()

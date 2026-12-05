@@ -94,11 +94,15 @@ internal sealed class AdaptiveSmoother
             bool midMoved = Math.Abs(stats.MedianP50 - prev.MedianP50) >= midTh;
             bool hiMoved = Math.Abs(stats.HighlightP - prev.HighlightP) >= hiTh;
             bool spikeMoved = Math.Abs(stats.P99 - prev.P99) >= spTh;
-            if (!shadowMoved && !midMoved && !hiMoved && !spikeMoved)
+            double shadowDelta = stats.ShadowP - prev.ShadowP;
+            double medianDelta = stats.MedianP50 - prev.MedianP50;
+            bool coherentChange = (shadowDelta >= 0.023 && medianDelta >= 0.030)
+                || (shadowDelta <= -0.023 && medianDelta <= -0.030);
+            if (!coherentChange && !shadowMoved && !midMoved && !hiMoved && !spikeMoved)
                 return target;
 
             var candidate = ComputeTarget(stats, preset);
-            if (daylight && candidate.MaxDelta(target) < 0.075)
+            if (daylight && !coherentChange && candidate.MaxDelta(target) < 0.075)
                 return target;
 
             anchoredStats = stats;
@@ -136,12 +140,12 @@ internal sealed class AdaptiveSmoother
         double fastAlpha = 1.0 - Math.Exp(-dtSeconds / attackTau);
         double slowAlpha = 1.0 - Math.Exp(-dtSeconds / releaseTau);
 
-        // Engage fast Attack ONLY for real glare/flashlights or stepping from dark interiors into bright sunlight;
-        // normal daytime camera panning stays calm and steady at ReleaseMs speed.
-        bool urgentBrighten = (current.ShadowLift - target.ShadowLift) >= 0.22
-            || (target.HighlightRolloff - current.HighlightRolloff) >= 0.25
-            || (anchoredStats?.P99 >= 0.90);
-        double downAlpha = urgentBrighten ? fastAlpha : slowAlpha;
+        double urgency = Math.Max(
+            Math.Clamp((current.ShadowLift - target.ShadowLift - 0.08) / 0.22, 0.0, 1.0),
+            Math.Clamp((target.HighlightRolloff - current.HighlightRolloff - 0.12) / 0.25, 0.0, 1.0));
+        if (anchoredStats is { } stats)
+            urgency = Math.Max(urgency, Math.Clamp((stats.P99 - 0.80) / 0.16, 0.0, 1.0));
+        double downAlpha = slowAlpha + (fastAlpha - slowAlpha) * urgency;
 
         double slAlpha = target.ShadowLift < current.ShadowLift ? downAlpha : slowAlpha;
         double gmAlpha = target.Gamma < current.Gamma ? downAlpha : slowAlpha;
@@ -150,13 +154,17 @@ internal sealed class AdaptiveSmoother
         double baAlpha = target.BlackAnchor < current.BlackAnchor ? downAlpha : slowAlpha;
         double ngAlpha = target.NightGain < current.NightGain ? downAlpha : slowAlpha;
 
-        current = new CurveParams(
+        var proposed = new CurveParams(
             MoveChannel(current.ShadowLift, target.ShadowLift, slAlpha),
             MoveChannel(current.Gamma, target.Gamma, gmAlpha),
             MoveChannel(current.HighlightRolloff, target.HighlightRolloff, hrAlpha),
             MoveChannel(current.Contrast, target.Contrast, ctAlpha),
             MoveChannel(current.BlackAnchor, target.BlackAnchor, baAlpha),
             MoveChannel(current.NightGain, target.NightGain, ngAlpha));
+        double delta = proposed.MaxDelta(current);
+        const double maxChangePerSecond = 1.4;
+        double maxStep = maxChangePerSecond * dtSeconds;
+        current = delta > maxStep ? CurveParams.Lerp(current, proposed, maxStep / delta) : proposed;
         return current;
     }
 
@@ -224,6 +232,7 @@ internal sealed class AdaptiveSmoother
 internal interface IDisplayOutput : IDisposable
 {
     bool UsesDirectCurve => false;
+    bool NeedsCurveTick => false;
     ushort[] ReadGamma();
     void WriteGamma(ushort[] ramp, ushort[]? baseline = null);
     int? ReadVibrancePercent();
@@ -341,7 +350,7 @@ internal sealed class AdaptiveController : IDisposable
         }
     }
 
-    internal void SetEnabled(bool active, VisionPreset preset, bool fastResume = false)
+    internal void SetEnabled(bool active, VisionPreset preset)
     {
         lock (sync)
         {
@@ -369,12 +378,7 @@ internal sealed class AdaptiveController : IDisposable
             }
             else if (lastStats.SampleCount > 0)
             {
-                smoother.ForceTarget(lastStats, preset, snapMostly: fastResume);
-                if (fastResume)
-                {
-                    int vib = AdaptiveSmoother.ComputeEffectiveVibrance(lastStats, preset);
-                    ApplyOutputsLocked(smoother.Current, vib, preset, force: true);
-                }
+                smoother.ForceTarget(lastStats, preset);
             }
         }
     }
@@ -437,7 +441,7 @@ internal sealed class AdaptiveController : IDisposable
             bool vibranceSupported = output.UsesDirectCurve || originalVibrancePercent is not null;
             bool vibranceChanged = vibranceSupported && lastAppliedVibrance != targetVibrance;
 
-            if (curveChanged || vibranceChanged)
+            if (curveChanged || vibranceChanged || output.NeedsCurveTick)
                 ApplyOutputsLocked(next, targetVibrance, preset, writeCurve: curveChanged, writeVibrance: vibranceChanged);
         }
     }

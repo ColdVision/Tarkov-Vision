@@ -1,10 +1,21 @@
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using TarkovVision.Core;
 
 namespace TarkovVision.UI;
 
 internal static class Theme
 {
+    internal static void SetHelp(ToolTip tooltip, string ru, string en, params Control[] controls)
+    {
+        string text = Language.Text(ru, en);
+        foreach (var control in controls)
+        {
+            tooltip.SetToolTip(control, text);
+            control.AccessibleDescription = text;
+        }
+    }
+
     internal static readonly Color Canvas = Color.FromArgb(0x0A, 0x10, 0x16);
     internal static readonly Color Surface = Color.FromArgb(0x11, 0x1A, 0x23);
     internal static readonly Color SurfaceDeep = Color.FromArgb(0x0C, 0x13, 0x1B);

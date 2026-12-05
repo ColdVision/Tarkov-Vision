@@ -35,7 +35,7 @@ internal sealed class AppSettings
     public string ActivePresetId { get; set; } = "balanced";
     public bool AutoEnabled { get; set; } = true;
     public bool EnableInDaylight { get; set; } = false;
-    public int CaptureHz { get; set; } = 4;
+    public int CaptureHz { get; set; } = 8;
     public RoiMode RoiMode { get; set; } = RoiMode.TarkovMasked;
     public double RoiTop { get; set; } = 0.30;
     public double RoiBottom { get; set; } = 0.10;

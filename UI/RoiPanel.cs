@@ -392,6 +392,7 @@ internal sealed class RoiEditorControl : Control
 
 internal sealed class RoiPanel : Panel
 {
+    private readonly ToolTip uiTips;
     private readonly Action<RoiMargins> onLiveChanged;
     private readonly Action<RoiMargins> onSave;
     private readonly List<Action> languageUpdates = [];
@@ -403,8 +404,9 @@ internal sealed class RoiPanel : Panel
     private readonly VisionButton defaultBtn, clearBtn, saveBtn;
     private bool syncing;
 
-    internal RoiPanel(RoiMargins initial, Action<RoiMargins> onLiveChanged, Action<RoiMargins> onSave)
+    internal RoiPanel(ToolTip uiTips, RoiMargins initial, Action<RoiMargins> onLiveChanged, Action<RoiMargins> onSave)
     {
+        this.uiTips = uiTips;
         this.onLiveChanged = onLiveChanged;
         this.onSave = onSave;
         Dock = DockStyle.Fill;
@@ -582,6 +584,17 @@ internal sealed class RoiPanel : Panel
     {
         foreach (var fn in languageUpdates)
             fn();
+        void Tip(string ru, string en, params Control[] controls) => Theme.SetHelp(uiTips, ru, en, controls);
+        Tip("Перетаскивай границы, чтобы исключить края из анализа яркости.", "Drag the edges to exclude parts of the frame from brightness analysis.", editor);
+        Tip("Исключает верхнюю часть кадра, например небо или верхние элементы интерфейса.", "Excludes the top of the frame, such as the sky or upper HUD.", slTop, valTop);
+        Tip("Исключает нижнюю часть кадра, например нижние элементы интерфейса.", "Excludes the bottom of the frame, such as the lower HUD.", slBottom, valBottom);
+        Tip("Исключает полосу слева. Процент считается от ширины кадра.", "Excludes a strip on the left as a percentage of the frame width.", slLeft, valLeft);
+        Tip("Исключает полосу справа. Процент считается от ширины кадра.", "Excludes a strip on the right as a percentage of the frame width.", slRight, valRight);
+        Tip("Возвращает стандартные отступы: 30% сверху, 10% снизу, 0% по бокам.",
+            "Restores the default margins: 30% top, 10% bottom, and 0% on the sides.", defaultBtn);
+        Tip("Убирает все отступы, чтобы для анализа использовался весь кадр.",
+            "Clears all margins so the entire frame can be analyzed.", clearBtn);
+        Tip("Сохраняет текущие границы зоны анализа для следующих запусков.", "Saves the analysis area for future sessions.", saveBtn);
         UpdateActiveBadge();
         editor.Invalidate();
     }

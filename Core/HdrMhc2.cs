@@ -374,6 +374,7 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
     private const int MaxLegacyBankScan = 128;
     private const long MinSwitchIntervalMs = 50; // ~20 Hz cap (fast switch, 0 FPS drop; 0 switches when steady)
     private const double IndexHysteresis = 0.78;
+    private const int MaxAutomaticIndexStep = 2;
     private const double PerceptualGamma = 1.25; // Finer steps in low-lift range where eye sensitivity is highest
     private const int RebakeDebounceMs = 250;
 
@@ -399,6 +400,7 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
     private VisionPreset activePreset = AppSettings.DefaultPresets()[0];
     private int currentIndex = -1;
     private bool applied;
+    private bool transitionPending;
     private bool disposed;
     private long lastApplyMs;
 
@@ -439,6 +441,7 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
     }
 
     public bool UsesDirectCurve => true;
+    public bool NeedsCurveTick => transitionPending;
     public ushort[] ReadGamma() => Gamma.LinearRamp();
     public void WriteGamma(ushort[] ramp, ushort[]? baseline = null) { }
     public int? ReadVibrancePercent() => 50;
@@ -629,16 +632,23 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
         double maxGamma = preset.MaxGamma / 100.0;
         double normalCap = NormalMaxIndex / (double)(BankCount - 1);
 
-        if (maxSl > 0.01 && curve.NightGain > 0.005)
-        {
-            double nightFrac = Math.Clamp(curve.NightGain / maxSl, 0.0, 1.0);
-            return Math.Clamp(normalCap + (1.0 - normalCap) * nightFrac, 0.0, 1.0);
-        }
-
         double slFrac = maxSl > 0.01 ? Math.Clamp(curve.ShadowLift / maxSl, 0.0, 1.0) : 0.0;
         double gmFrac = (maxGamma - 1.0) > 0.01 ? Math.Clamp((curve.Gamma - 1.0) / (maxGamma - 1.0), 0.0, 1.0) : slFrac;
         double linearT = Math.Clamp(maxSl > 0.01 ? (0.72 * slFrac + 0.28 * gmFrac) : gmFrac, 0.0, 1.0);
-        return Math.Pow(linearT, 1.0 / PerceptualGamma) * normalCap;
+        double normalPosition = Math.Pow(linearT, 1.0 / PerceptualGamma) * normalCap;
+        if (maxSl <= 0.01 || curve.NightGain <= 0)
+            return normalPosition;
+
+        double nightFraction = Math.Clamp(curve.NightGain / maxSl, 0.0, 1.0);
+        double blend = Math.Min(1.0, nightFraction / 0.20);
+        blend *= blend * (3.0 - 2.0 * blend);
+        return normalPosition + (normalCap - normalPosition) * blend + (1.0 - normalCap) * nightFraction;
+    }
+
+    internal static int LimitAutomaticBankStep(int current, int requested)
+    {
+        int start = Math.Max(0, current);
+        return Math.Clamp(requested, start - MaxAutomaticIndexStep, start + MaxAutomaticIndexStep);
     }
 
     public void ApplyCurve(in CurveParams curve, int vibrancePercent, VisionPreset? preset = null, bool force = false)
@@ -659,15 +669,25 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
         {
             if (disposed) return;
 
+            transitionPending = false;
             if (!force && applied && currentIndex >= 0)
             {
-                if (now - lastApplyMs < MinSwitchIntervalMs)
-                    return;
                 if (Math.Abs(rawPos - currentIndex) < IndexHysteresis)
                     return;
+                if (now - lastApplyMs < MinSwitchIntervalMs)
+                {
+                    transitionPending = true;
+                    return;
+                }
             }
 
             int nextIndex = Math.Clamp((int)Math.Round(rawPos), 0, BankCount - 1);
+            if (!force && !activePreset.IsManual)
+            {
+                int requested = nextIndex;
+                nextIndex = LimitAutomaticBankStep(currentIndex, requested);
+                transitionPending = nextIndex != requested;
+            }
             if (!force && applied && nextIndex == currentIndex)
                 return;
 
@@ -710,6 +730,7 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
             }
             catch { }
             applied = false;
+            transitionPending = false;
             currentIndex = -1;
         }
     }
@@ -734,6 +755,7 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
             }
             catch { }
             applied = false;
+            transitionPending = false;
             currentIndex = -1;
         }
     }

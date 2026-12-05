@@ -5,6 +5,7 @@ namespace TarkovVision.UI;
 
 internal sealed class ObsPanel : Panel
 {
+    private readonly ToolTip uiTips;
     private readonly TextBox portInput = new() { MaxLength = 5, BorderStyle = BorderStyle.None, TextAlign = HorizontalAlignment.Center };
     private readonly TextBox passwordInput = new() { UseSystemPasswordChar = true, BorderStyle = BorderStyle.None };
     private readonly VisionComboBox sourceCombo = new() { DropDownStyle = ComboBoxStyle.DropDownList, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 26 };
@@ -40,12 +41,14 @@ internal sealed class ObsPanel : Panel
         Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "TarkovVision");
 
     internal ObsPanel(
+        ToolTip uiTips,
         ObsSettings initial,
         Action<ObsSettings> onCommit,
         Action<ObsCurveSettings> onCurveChanged,
         Func<VisionPreset> getLivePreset,
         Func<ObsSettings, Task<string>> onTakeScreenshot)
     {
+        this.uiTips = uiTips;
         this.onCommit = onCommit;
         this.onCurveChanged = onCurveChanged;
         this.getLivePreset = getLivePreset;
@@ -271,6 +274,24 @@ internal sealed class ObsPanel : Panel
 
         screenshotBtn.Text = Language.Text("Скриншот OBS", "OBS Screenshot");
         openFolderBtn.Text = Language.Text("Папка", "Folder");
+
+        void Tip(string ru, string en, params Control[] controls) => Theme.SetHelp(uiTips, ru, en, controls);
+        Tip("Порт сервера WebSocket в OBS. Обычно это 4455.", "OBS WebSocket server port. The default is 4455.", portInput, portLabel);
+        Tip("Пароль из настроек WebSocket в OBS. Оставь пустым, если проверка пароля выключена.",
+            "Enter the password from OBS WebSocket settings. Leave it blank if authentication is disabled.", passwordInput, passwordLabel);
+        Tip("Выбирает источник или сцену OBS, к которой будет применяться фильтр.", "Selects the OBS source or scene the filter will adjust.", sourceCombo, sourceLabel);
+        Tip("Подключается к OBS и загружает список источников и сцен.", "Connects to OBS and lists its sources and scenes.", connectBtn);
+        Tip("Сохраняет параметры подключения и выбранный источник OBS.", "Saves the connection settings and selected OBS source.", saveBtn);
+        Tip("Включает или выключает коррекцию для выбранного источника OBS.", "Enables or disables correction for the selected OBS source.", obsToggleBtn);
+        Tip("Переносит параметры активного пресета монитора в настройки OBS.", "Copies the active monitor preset settings to OBS.", copyFromLiveBtn);
+        Tip("Задаёт предел осветления теней в картинке для зрителей.", "Limits how much dark areas can brighten in the viewer output.", slShadowLift, lblShadowLift);
+        Tip("Задаёт, насколько сильно могут осветляться средние тона в OBS.", "Sets the maximum midtone brightening in OBS.", slGamma, lblGamma);
+        Tip("Задаёт предел приглушения самых ярких участков в OBS.", "Limits how much the brightest areas can be softened in OBS.", slRolloff, lblRolloff);
+        Tip("Усиливает различие между тёмными оттенками в OBS.", "Increases separation between dark tones in OBS.", slContrast, lblContrast);
+        Tip("Чем выше цель, тем активнее кривая OBS осветляет тёмные сцены.", "Higher targets lift dark scenes more aggressively in OBS.", slTargetShadow, lblTargetShadow);
+        Tip("Меняет насыщенность для зрителей. 50% оставляет её без изменений.", "Adjusts color saturation for viewers. 50% leaves it unchanged.", slVibrance, lblVibrance);
+        Tip("Сохраняет текущий кадр выбранного источника OBS в PNG.", "Saves the current frame of the selected OBS source as a PNG.", screenshotBtn);
+        Tip("Открывает папку со скриншотами OBS.", "Opens the OBS screenshot folder.", openFolderBtn);
 
         if (!hasCustomStatus)
             statusLabel.Text = Language.Text(

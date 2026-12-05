@@ -164,7 +164,7 @@ Because Windows 11 ignores `SetDeviceGammaRamp` in HDR and Auto Color Management
 ## ⚡ Installation
 
 ### Option 1 — Windows Installer (Recommended)
-1. Download **`TarkovVision-Setup-1.0.5.exe`** from [Releases](https://github.com/ColdVision/Tarkov-Vision/releases/latest).
+1. Download **`TarkovVision-Setup-1.0.6.exe`** from [Releases](https://github.com/ColdVision/Tarkov-Vision/releases/latest).
 2. Run the installer — language is selected automatically from your Windows UI language (**English** / **Русский**).
 3. Optionally check **Create a desktop shortcut** and **Start Tarkov Vision automatically with Windows**.
 4. Launch **Tarkov Vision**. If your monitor is in HDR mode, click **Setup HDR (1-time)** once on the top banner.

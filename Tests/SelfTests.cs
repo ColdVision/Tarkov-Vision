@@ -17,6 +17,7 @@ internal static class SelfTests
         TestFrameAnalyzerAndRoi();
         TestRaidMenuDetection();
         TestAdaptiveSmootherHysteresisAndEma();
+        TestPreviewTransitions();
         TestAdaptiveControllerLifecycle();
         TestSettingsAndHotkeys();
         TestDisplayDiagnostics();
@@ -297,6 +298,33 @@ internal static class SelfTests
         var dayPan = dayTrees with { ShadowP = 0.15, MedianP50 = 0.27, HighlightP = 0.61 };
         var tDayPan = smoother.UpdateTarget(dayPan, preset);
         Require(tDayPan == tDay, "Daytime camera panning should stay rock-steady without pumping target curve.");
+    }
+
+    private static void TestPreviewTransitions()
+    {
+        var preset = AppSettings.DefaultPresets()[0];
+        var daylight = new FrameStats(0.05, 0.08, 0.14, 0.24, 0.55, 0.72, 0.28, 5000, []);
+        var smoother = new AdaptiveSmoother();
+        var target = smoother.UpdateTarget(daylight, preset);
+        var shade = daylight with { ShadowP = 0.116, MedianP50 = 0.208 };
+        Require(smoother.UpdateTarget(shade, preset).ShadowLift > target.ShadowLift,
+            "Coherent shadow and midtone changes should update the target in one frame.");
+
+        var corrected = new CurveParams(0.70, 1.30, 0.2, 0.2, 0.01, 0.0);
+        smoother.Reset(corrected);
+        smoother.UpdateTarget(daylight with { ShadowP = 0.4, MedianP50 = 0.7, P99 = 0.99 }, preset);
+        Require(smoother.Step(0.033, preset).MaxDelta(corrected) <= 0.047,
+            "The first output tick must bound the size of a correction.");
+
+        var nearNight = new CurveParams(0.25, 1.15, 0.3, 0.2, 0.01, 0.004);
+        double before = Mhc2DisplayOutput.ComputeBankFraction(nearNight, preset);
+        double after = Mhc2DisplayOutput.ComputeBankFraction(nearNight with { NightGain = 0.006 }, preset);
+        Require(Math.Abs(after - before) * (Mhc2DisplayOutput.BankCount - 1) < 1,
+            "Crossing the old NightGain threshold must not skip HDR steps.");
+        Require(Mhc2DisplayOutput.LimitAutomaticBankStep(5, 40) == 7
+            && Mhc2DisplayOutput.LimitAutomaticBankStep(40, 5) == 38
+            && Mhc2DisplayOutput.LimitAutomaticBankStep(-1, 40) == 2,
+            "Automatic HDR switching must limit the size of upward, downward and initial steps.");
     }
 
     private static void TestAdaptiveControllerLifecycle()
