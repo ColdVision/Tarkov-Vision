@@ -495,8 +495,10 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
         string tag = SanitizeTag(display.Source);
         var luid = MakeLuid(display.AdapterLuid);
 
-        // Clean up any legacy A/B files and any excess bank files >= BankCount
+        // Clean up any legacy A/B files, stale bank tags from prior DISPLAY numbering (e.g. DISPLAY1 -> DISPLAY11),
+        // and any excess bank files >= BankCount so Windows ICMProfileAC stays safely under its 64-entry ceiling.
         CleanupLegacyAbProfiles(tag, luid, display.SourceId, display.Hdr);
+        DissociateOtherBankTags(tag, luid, display.SourceId, display.Hdr);
         for (int i = BankCount; i < MaxLegacyBankScan; i++)
         {
             string excessName = BankProfileName(tag, i);
@@ -561,6 +563,7 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
         string tag = SanitizeTag(display.Source);
         var luid = MakeLuid(display.AdapterLuid);
         CleanupLegacyAbProfiles(tag, luid, display.SourceId, display.Hdr);
+        DissociateOtherBankTags(tag, luid, display.SourceId, display.Hdr);
 
         for (int i = 0; i < MaxLegacyBankScan; i++)
         {
@@ -812,8 +815,37 @@ internal sealed class Mhc2DisplayOutput : IDisplayOutput
         }
     }
 
+    private static void DissociateOtherBankTags(string activeTag, Luid luid, uint sourceId, bool isHdr)
+    {
+        string activePrefix = $"TarkovVision_Bank_{activeTag}_";
+        try
+        {
+            foreach (string path in Directory.EnumerateFiles(SystemColorDir, "TarkovVision_Bank_*.icm"))
+            {
+                string name = Path.GetFileName(path);
+                if (name.StartsWith(activePrefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try
+                {
+                    _ = ColorProfileRemoveDisplayAssociation(
+                        ScopeCurrentUser,
+                        name,
+                        luid,
+                        sourceId,
+                        dissociateAdvancedColor: isHdr);
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
     private void EnsureAllAssociated()
     {
+        // Self-heal if Windows renumbered this display (e.g. DISPLAY1 -> DISPLAY11) and left old bank associations
+        // attached to the same hardware monitor, which would otherwise exceed Windows' 64-profile ICMProfileAC limit.
+        DissociateOtherBankTags(safeTag, adapterLuid, display.SourceId, display.Hdr);
+
         for (int i = 0; i < BankCount; i++)
         {
             int hr = ColorProfileAddDisplayAssociation(
